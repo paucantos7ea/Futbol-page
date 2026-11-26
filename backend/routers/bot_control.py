@@ -1,0 +1,85 @@
+"""Bot control, quantitative settings, scheduler status & quota monitoring router."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
+from backend.database import get_db
+from backend.schemas import (
+    ApiQuotaOut,
+    BotSettingsOut,
+    BotSettingsUpdate,
+    BotStatusOut,
+)
+from backend.services.bot_engine import (
+    get_db_counts,
+    get_scheduler_state,
+    get_settings_dict,
+    recalculate_models_and_value_bets,
+    run_bot_cycle,
+    update_settings_dict,
+)
+from backend.services.cache_guard import get_quota_usage
+from backend.services.seed_mock import seed_database
+
+router = APIRouter(tags=["bot-control"])
+
+
+def _build_status(db: Session) -> BotStatusOut:
+    cfg = get_settings_dict(db)
+    sched = get_scheduler_state()
+    counts = get_db_counts(db)
+    quotas = [ApiQuotaOut(**q) for q in get_quota_usage(db)]
+    return BotStatusOut(
+        data_mode=cfg["data_mode"],
+        scheduler_running=sched["scheduler_running"],
+        scan_interval_minutes=sched["scan_interval_minutes"],
+        last_run_at=sched["last_run_at"],
+        next_run_at=sched["next_run_at"],
+        leagues_count=counts["leagues_count"],
+        teams_count=counts["teams_count"],
+        players_count=counts["players_count"],
+        matches_finished=counts["matches_finished"],
+        matches_scheduled=counts["matches_scheduled"],
+        active_value_bets=counts["active_value_bets"],
+        quotas=quotas,
+    )
+
+
+@router.get("/bot/status", response_model=BotStatusOut)
+def get_bot_status(db: Session = Depends(get_db)) -> BotStatusOut:
+    """Return scheduler health, DB entity counts, and API quota consumption."""
+    return _build_status(db)
+
+
+@router.post("/bot/run-now", response_model=BotStatusOut)
+def trigger_bot_run_now(db: Session = Depends(get_db)) -> BotStatusOut:
+    """Trigger an immediate modeling, EV scan, and settlement cycle."""
+    run_bot_cycle(db)
+    return _build_status(db)
+
+
+@router.get("/bot/settings", response_model=BotSettingsOut)
+def get_bot_settings(db: Session = Depends(get_db)) -> BotSettingsOut:
+    """Return active quantitative bot and bankroll parameters."""
+    return BotSettingsOut(**get_settings_dict(db))
+
+
+@router.put("/bot/settings", response_model=BotSettingsOut)
+def update_bot_settings(
+    payload: BotSettingsUpdate,
+    db: Session = Depends(get_db),
+) -> BotSettingsOut:
+    """Persist settings changes and immediately recalculate models and value bets."""
+    updates = payload.model_dump(exclude_unset=True)
+    updated = update_settings_dict(db, updates)
+    recalculate_models_and_value_bets(db)
+    return BotSettingsOut(**updated)
+
+
+@router.post("/bot/reset-mock", response_model=BotStatusOut)
+def reset_mock_data(db: Session = Depends(get_db)) -> BotStatusOut:
+    """Deterministically reset and re-seed the SQLite database with mock football data."""
+    seed_database(db, force_reset=True)
+    return _build_status(db)

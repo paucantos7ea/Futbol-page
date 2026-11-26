@@ -1,0 +1,237 @@
+"""Leagues & Team Analytics router (/api/leagues, /api/teams, /api/teams/{team_id})."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from backend.database import get_db
+from backend.models import League, Match, ModelPrediction, Team, ValueBet
+from backend.routers._helpers import build_match_summary_out
+from backend.schemas import LeagueOut, MatchSummaryOut, TeamAnalyticsOut, TeamDetailOut
+from backend.services.bot_engine import compute_team_strengths, get_settings_dict
+
+router = APIRouter(tags=["teams"])
+
+
+def _compute_team_analytics_rows(
+    db: Session,
+    leagues: list[League],
+    teams: list[Team],
+    n0: float,
+) -> list[TeamAnalyticsOut]:
+    league_map = {lg.id: lg for lg in leagues}
+    strengths_by_league: dict[int, dict[str, Any]] = {
+        lg.id: compute_team_strengths(db, lg.id, n0=n0) for lg in leagues
+    }
+
+    team_ids = [t.id for t in teams]
+    finished_matches = (
+        db.query(Match)
+        .filter(
+            Match.status == "FINISHED",
+            (Match.home_team_id.in_(team_ids)) | (Match.away_team_id.in_(team_ids)),
+        )
+        .all()
+        if team_ids
+        else []
+    )
+
+    stats: dict[int, dict[str, float | int]] = {
+        t.id: {
+            "played": 0,
+            "wins": 0,
+            "draws": 0,
+            "losses": 0,
+            "points": 0,
+            "gf_home": 0,
+            "ga_home": 0,
+            "gf_away": 0,
+            "ga_away": 0,
+            "over25": 0,
+            "btts": 0,
+            "corners_sum": 0.0,
+            "yc_sum": 0.0,
+        }
+        for t in teams
+    }
+
+    for m in finished_matches:
+        hg = int(m.home_goals or 0)
+        ag = int(m.away_goals or 0)
+        is_over25 = 1 if (hg + ag) > 2 else 0
+        is_btts = 1 if (hg > 0 and ag > 0) else 0
+        hc = float(m.home_corners or 0)
+        ac = float(m.away_corners or 0)
+        hyc = float(m.home_yellow_cards or 0)
+        ayc = float(m.away_yellow_cards or 0)
+
+        if m.home_team_id in stats:
+            s = stats[m.home_team_id]
+            s["played"] += 1
+            s["gf_home"] += hg
+            s["ga_home"] += ag
+            s["over25"] += is_over25
+            s["btts"] += is_btts
+            s["corners_sum"] += hc
+            s["yc_sum"] += hyc
+            if hg > ag:
+                s["wins"] += 1
+                s["points"] += 3
+            elif hg == ag:
+                s["draws"] += 1
+                s["points"] += 1
+            else:
+                s["losses"] += 1
+
+        if m.away_team_id in stats:
+            s = stats[m.away_team_id]
+            s["played"] += 1
+            s["gf_away"] += ag
+            s["ga_away"] += hg
+            s["over25"] += is_over25
+            s["btts"] += is_btts
+            s["corners_sum"] += ac
+            s["yc_sum"] += ayc
+            if ag > hg:
+                s["wins"] += 1
+                s["points"] += 3
+            elif ag == hg:
+                s["draws"] += 1
+                s["points"] += 1
+            else:
+                s["losses"] += 1
+
+    rows: list[TeamAnalyticsOut] = []
+    for team in teams:
+        lg = league_map[team.league_id]
+        st = stats[team.id]
+        played = int(st["played"])
+        t_rating = strengths_by_league[team.league_id]["teams"].get(team.id, {})
+        rows.append(
+            TeamAnalyticsOut(
+                id=team.id,
+                league_id=team.league_id,
+                league_name=lg.name,
+                name=team.name,
+                short_name=team.short_name,
+                crest_url=team.crest_url,
+                elo_rating=team.elo_rating,
+                played=played,
+                wins=int(st["wins"]),
+                draws=int(st["draws"]),
+                losses=int(st["losses"]),
+                points=int(st["points"]),
+                gf_home=int(st["gf_home"]),
+                ga_home=int(st["ga_home"]),
+                gf_away=int(st["gf_away"]),
+                ga_away=int(st["ga_away"]),
+                smoothed_attack_home=float(t_rating.get("attack_home", lg.avg_home_goals)),
+                smoothed_defense_home=float(t_rating.get("defense_home", lg.avg_away_goals)),
+                smoothed_attack_away=float(t_rating.get("attack_away", lg.avg_away_goals)),
+                smoothed_defense_away=float(t_rating.get("defense_away", lg.avg_home_goals)),
+                over_25_pct=(float(st["over25"]) / played * 100.0) if played > 0 else 0.0,
+                btts_pct=(float(st["btts"]) / played * 100.0) if played > 0 else 0.0,
+                avg_corners=(float(st["corners_sum"]) / played) if played > 0 else 0.0,
+                avg_yellow_cards=(float(st["yc_sum"]) / played) if played > 0 else 0.0,
+            )
+        )
+
+    rows.sort(
+        key=lambda r: (
+            r.league_id,
+            -r.points,
+            -((r.gf_home + r.gf_away) - (r.ga_home + r.ga_away)),
+            r.name,
+        )
+    )
+    return rows
+
+
+@router.get("/leagues", response_model=list[LeagueOut])
+def list_leagues(db: Session = Depends(get_db)) -> list[LeagueOut]:
+    """Return all football competitions tracked in SQLite."""
+    leagues = db.query(League).order_by(League.id.asc()).all()
+    return [LeagueOut.model_validate(lg) for lg in leagues]
+
+
+@router.get("/teams", response_model=list[TeamAnalyticsOut])
+def list_teams(
+    league_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> list[TeamAnalyticsOut]:
+    """Return standings, Poisson Home/Away attack & defense ratings, and market tendencies."""
+    cfg = get_settings_dict(db)
+    lg_query = db.query(League)
+    team_query = db.query(Team)
+    if league_id is not None:
+        lg_query = lg_query.filter(League.id == league_id)
+        team_query = team_query.filter(Team.league_id == league_id)
+
+    leagues = lg_query.order_by(League.id.asc()).all()
+    teams = team_query.order_by(Team.id.asc()).all()
+    if not teams:
+        return []
+    return _compute_team_analytics_rows(db, leagues, teams, n0=cfg["bayesian_prior_n0"])
+
+
+@router.get("/teams/{team_id}", response_model=TeamDetailOut)
+def get_team_detail(
+    team_id: int,
+    db: Session = Depends(get_db),
+) -> TeamDetailOut:
+    """Return detailed team analytics plus recent and upcoming fixtures."""
+    team = db.query(Team).filter(Team.id == team_id).first()
+    if team is None:
+        raise HTTPException(status_code=404, detail=f"Team {team_id} not found")
+    league = db.query(League).filter(League.id == team.league_id).first()
+    if league is None:
+        raise HTTPException(status_code=404, detail="League not found")
+
+    cfg = get_settings_dict(db)
+    analytics = _compute_team_analytics_rows(
+        db, [league], [team], n0=cfg["bayesian_prior_n0"]
+    )[0]
+
+    recent_raw = (
+        db.query(Match)
+        .filter((Match.home_team_id == team_id) | (Match.away_team_id == team_id))
+        .order_by(Match.kickoff_utc.desc())
+        .limit(10)
+        .all()
+    )
+
+    all_league_teams = {
+        t.id: t for t in db.query(Team).filter(Team.league_id == team.league_id).all()
+    }
+    match_ids = [m.id for m in recent_raw]
+    preds = {
+        p.match_id: p
+        for p in db.query(ModelPrediction)
+        .filter(ModelPrediction.match_id.in_(match_ids))
+        .all()
+    } if match_ids else {}
+    vbs_by_match: dict[int, list[ValueBet]] = defaultdict(list)
+    if match_ids:
+        for vb in db.query(ValueBet).filter(ValueBet.match_id.in_(match_ids)).all():
+            vbs_by_match[vb.match_id].append(vb)
+
+    recent_matches: list[MatchSummaryOut] = [
+        build_match_summary_out(
+            match=m,
+            league=league,
+            home_team=all_league_teams[m.home_team_id],
+            away_team=all_league_teams[m.away_team_id],
+            pred=preds.get(m.id),
+            match_vbs=vbs_by_match[m.id],
+        )
+        for m in recent_raw
+    ]
+
+    return TeamDetailOut(
+        **analytics.model_dump(),
+        recent_matches=recent_matches,
+    )

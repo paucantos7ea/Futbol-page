@@ -1,0 +1,480 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Database,
+  Play,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+} from "lucide-react";
+import {
+  fetchBotSettings,
+  fetchBotStatus,
+  resetMockData,
+  runBotNow,
+  updateBotSettings,
+} from "../api/client";
+import { KpiCard } from "../components/common/KpiCard";
+import type { ApiQuotaOut, BotSettingsUpdate } from "../types";
+import { formatDateTime } from "../utils/format";
+
+const PROVIDER_LABELS: Record<string, { title: string; windowLabel: string }> = {
+  api_football: { title: "API-Football v3", windowLabel: "Límite diario (95 req/día)" },
+  goal_api: { title: "GOAL API", windowLabel: "Límite diario (950 req/día)" },
+  the_odds_api: { title: "The Odds API v4", windowLabel: "Límite mensual (480 créditos/mes)" },
+};
+
+function QuotaBar({ quota }: { quota: ApiQuotaOut }) {
+  const ratio = quota.limit > 0 ? Math.min(1, quota.used / quota.limit) : 0;
+  const pct = ratio * 100;
+  const isDanger = quota.blocked || pct >= 90;
+  const isWarn = !isDanger && pct >= 70;
+  const meta = PROVIDER_LABELS[quota.provider] ?? {
+    title: quota.provider,
+    windowLabel: quota.period,
+  };
+
+  return (
+    <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <div className="text-sm font-semibold text-slate-100">{meta.title}</div>
+          <div className="text-xs text-slate-400">{meta.windowLabel}</div>
+        </div>
+        <div className="text-right font-mono tabular-nums">
+          <div
+            className={`text-sm font-bold ${
+              isDanger
+                ? "text-rose-400"
+                : isWarn
+                ? "text-amber-400"
+                : "text-emerald-400"
+            }`}
+          >
+            {quota.used} / {quota.limit} {quota.period}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            Restantes: {quota.remaining}
+          </div>
+        </div>
+      </div>
+
+      <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-900 border border-slate-800">
+        <div
+          style={{ width: `${pct}%` }}
+          className={`h-full transition-all ${
+            isDanger ? "bg-rose-500" : isWarn ? "bg-amber-400" : "bg-emerald-500"
+          }`}
+        />
+      </div>
+
+      {(isDanger || isWarn) && (
+        <div
+          className={`flex items-center gap-1.5 text-xs ${
+            isDanger ? "text-rose-400" : "text-amber-400"
+          }`}
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {quota.blocked
+            ? "Cuota alcanzada: llamadas externas bloqueadas, sirviendo SQLite local."
+            : "Cerca del límite gratuito: el caché guardará las respuestas para proteger $0 coste."}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function BotControlPage() {
+  const queryClient = useQueryClient();
+  const [feedback, setFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(
+    null
+  );
+
+  const { data: status, isLoading: loadingStatus } = useQuery({
+    queryKey: ["bot-status"],
+    queryFn: fetchBotStatus,
+    refetchInterval: 15_000,
+  });
+
+  const { data: settings } = useQuery({
+    queryKey: ["bot-settings"],
+    queryFn: fetchBotSettings,
+  });
+
+  const [form, setForm] = useState<BotSettingsUpdate>({
+    dixon_coles_rho: -0.1,
+    bayesian_prior_n0: 5,
+    kelly_fraction: 0.25,
+    max_stake_pct: 0.05,
+    min_ev_threshold: 0.03,
+    virtual_bankroll_initial: 100,
+    auto_paper_bet_enabled: false,
+  });
+
+  useEffect(() => {
+    if (settings) {
+      setForm({
+        dixon_coles_rho: settings.dixon_coles_rho,
+        bayesian_prior_n0: settings.bayesian_prior_n0,
+        kelly_fraction: settings.kelly_fraction,
+        max_stake_pct: settings.max_stake_pct,
+        min_ev_threshold: settings.min_ev_threshold,
+        virtual_bankroll_initial: settings.virtual_bankroll_initial,
+        auto_paper_bet_enabled: settings.auto_paper_bet_enabled,
+      });
+    }
+  }, [settings]);
+
+  const showMessage = (type: "ok" | "err", text: string) => {
+    setFeedback({ type, text });
+    window.setTimeout(() => setFeedback(null), 5000);
+  };
+
+  const invalidateAllQuant = () => {
+    queryClient.invalidateQueries({ queryKey: ["bot-status"] });
+    queryClient.invalidateQueries({ queryKey: ["bot-settings"] });
+    queryClient.invalidateQueries({ queryKey: ["value-bets"] });
+    queryClient.invalidateQueries({ queryKey: ["matches"] });
+    queryClient.invalidateQueries({ queryKey: ["teams"] });
+    queryClient.invalidateQueries({ queryKey: ["paper-bets"] });
+    queryClient.invalidateQueries({ queryKey: ["paper-bet-metrics"] });
+  };
+
+  const runNowMutation = useMutation({
+    mutationFn: runBotNow,
+    onSuccess: (res) => {
+      invalidateAllQuant();
+      showMessage(
+        "ok",
+        `Bot ejecutado y recalculado: ${res.active_value_bets} Value Bets activos.`
+      );
+    },
+    onError: (err: Error) => showMessage("err", err.message),
+  });
+
+  const resetMockMutation = useMutation({
+    mutationFn: resetMockData,
+    onSuccess: (res) => {
+      invalidateAllQuant();
+      showMessage(
+        "ok",
+        `Datos Mock reseteados determinísticamente (seed=42). ${res.active_value_bets} Value Bets activos.`
+      );
+    },
+    onError: (err: Error) => showMessage("err", err.message),
+  });
+
+  const saveSettingsMutation = useMutation({
+    mutationFn: (payload: BotSettingsUpdate) => updateBotSettings(payload),
+    onSuccess: () => {
+      invalidateAllQuant();
+      showMessage(
+        "ok",
+        "Parámetros cuantitativos guardados y modelos recalculados correctamente."
+      );
+    },
+    onError: (err: Error) => showMessage("err", err.message),
+  });
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    saveSettingsMutation.mutate(form);
+  };
+
+  const isLive = status?.data_mode === "live";
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-100 flex items-center gap-2.5">
+            <Bot className="h-6 w-6 text-cyan-400" />
+            Control del Bot Cuantitativo & APIs ($0 Coste)
+          </h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Control del motor Dixon-Coles, cuotas gratuitas protegidas por caché SQLite y calibración de Kelly.
+          </p>
+        </div>
+
+        <span
+          className={`rounded-full px-3.5 py-1.5 text-xs font-mono font-bold border ${
+            isLive
+              ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+              : "border-cyan-500/40 bg-cyan-500/15 text-cyan-300"
+          }`}
+        >
+          MODO: {isLive ? "LIVE API" : "MOCK LOCAL"}
+        </span>
+      </div>
+
+      {feedback && (
+        <div
+          className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-sm ${
+            feedback.type === "ok"
+              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+              : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+          }`}
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Telemetry & Action Buttons */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <KpiCard
+          label="Scheduler Automático"
+          value={status?.scheduler_running ? "ACTIVO" : "EN ESPERA"}
+          sublabel={
+            status ? `Intervalo cada ${status.scan_interval_minutes} min` : undefined
+          }
+          tone={status?.scheduler_running ? "emerald" : "cyan"}
+        />
+        <KpiCard
+          label="Última Ejecución"
+          value={formatDateTime(status?.last_run_at)}
+          sublabel={`Próxima: ${formatDateTime(status?.next_run_at)}`}
+        />
+        <KpiCard
+          label="Base de Datos Local"
+          value={status ? `${status.leagues_count} Ligas · ${status.teams_count} Eq.` : "—"}
+          sublabel={
+            status
+              ? `${status.players_count} jugadores · ${status.matches_finished} fin / ${status.matches_scheduled} prog`
+              : undefined
+          }
+          icon={<Database className="h-4 w-4 text-cyan-400" />}
+        />
+        <KpiCard
+          label="Señales EV+ Activas"
+          value={status?.active_value_bets ?? 0}
+          sublabel="Coste operativo garantizado: $0.00"
+          tone="emerald"
+          icon={<ShieldCheck className="h-4 w-4 text-emerald-400" />}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/90 p-4">
+        <button
+          type="button"
+          disabled={runNowMutation.isPending || loadingStatus}
+          onClick={() => runNowMutation.mutate()}
+          className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/20 px-4 py-2.5 text-sm font-semibold text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-50 transition-colors"
+        >
+          <Play className="h-4 w-4 fill-current" />
+          {runNowMutation.isPending
+            ? "Ejecutando motor..."
+            : "Ejecutar Bot y Recalcular Ahora"}
+        </button>
+
+        <button
+          type="button"
+          disabled={resetMockMutation.isPending}
+          onClick={() => resetMockMutation.mutate()}
+          className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 text-sm font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-50 transition-colors"
+        >
+          <RotateCcw className="h-4 w-4" />
+          {resetMockMutation.isPending
+            ? "Reseteando SQLite..."
+            : "Resetear Datos Mock"}
+        </button>
+      </div>
+
+      {/* Quotas + Settings Form */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        {/* Free Tier Quotas */}
+        <div className="xl:col-span-5 rounded-xl border border-slate-800 bg-slate-900/90 p-5 space-y-4">
+          <div>
+            <h2 className="text-base font-bold text-slate-100">
+              Cuotas API Gratuitas ($0 Coste)
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Todas las peticiones pasan por <code className="text-cyan-400">cache_guard.py</code> (SQLite TTL). Si se alcanza el tope, las llamadas externas se bloquean automáticamente.
+            </p>
+          </div>
+          <div className="space-y-3">
+            {(status?.quotas ?? []).map((q) => (
+              <QuotaBar key={q.provider} quota={q} />
+            ))}
+          </div>
+        </div>
+
+        {/* Quantitative Settings Form */}
+        <form
+          onSubmit={handleSubmit}
+          className="xl:col-span-7 rounded-xl border border-slate-800 bg-slate-900/90 p-5 space-y-5"
+        >
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-base font-bold text-slate-100">
+                Parámetros del Motor Cuantitativo
+              </h2>
+              <p className="text-xs text-slate-400">
+                Guardar recalcula predicciones y Value Bets al instante sobre SQLite.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Dixon-Coles ρ (Correlación bajos marcadores)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min={-0.5}
+                max={0.5}
+                value={form.dixon_coles_rho ?? -0.1}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, dixon_coles_rho: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-cyan-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Ajusta la dependencia en 0-0, 1-0, 0-1 y 1-1. Valores típicos en fútbol: -0.13 a -0.05.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Prior Bayesiano N₀ (Shrinkage)
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                min={0}
+                max={50}
+                value={form.bayesian_prior_n0 ?? 5}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, bayesian_prior_n0: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-cyan-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Peso de la media de liga para suavizar muestras pequeñas al inicio de temporada.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Fracción de Kelly (0.01 – 1.0)
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min={0.01}
+                max={1}
+                value={form.kelly_fraction ?? 0.25}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, kelly_fraction: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-emerald-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Multiplicador conservador sobre Kelly completo (0.25 = Quarter Kelly) para reducir volatilidad.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Stake Máximo (% Bankroll, ratio 0–1)
+              </label>
+              <input
+                type="number"
+                step="0.005"
+                min={0.005}
+                max={1}
+                value={form.max_stake_pct ?? 0.05}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, max_stake_pct: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-emerald-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Techo de riesgo por apuesta individual (ej. 0.05 = máximo 5% del bankroll virtual).
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Umbral Mínimo EV (ratio, ej. 0.03 = 3%)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min={-1}
+                max={5}
+                value={form.min_ev_threshold ?? 0.03}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, min_ev_threshold: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-amber-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Valor esperado mínimo exigido para publicar una oportunidad en el Radar EV+.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Bankroll Virtual Inicial (unidades)
+              </label>
+              <input
+                type="number"
+                step="10"
+                min={1}
+                value={form.virtual_bankroll_initial ?? 100}
+                onChange={(e) =>
+                  setForm((f) => ({
+                    ...f,
+                    virtual_bankroll_initial: Number(e.target.value),
+                  }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Capital base utilizado para el cálculo de la curva de equity y tamaño de stake Kelly.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-4 py-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-200">
+                Auto Paper Betting en cada escaneo
+              </div>
+              <div className="text-xs text-slate-400">
+                Registra automáticamente los picks que superen el umbral EV en Paper Betting.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(form.auto_paper_bet_enabled)}
+              onChange={(e) =>
+                setForm((f) => ({ ...f, auto_paper_bet_enabled: e.target.checked }))
+              }
+              className="h-5 w-5 accent-emerald-400 cursor-pointer"
+            />
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={saveSettingsMutation.isPending}
+              className="inline-flex items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/20 px-5 py-2.5 text-sm font-semibold text-cyan-300 hover:bg-cyan-500/30 disabled:opacity-50 transition-colors"
+            >
+              <Save className="h-4 w-4" />
+              {saveSettingsMutation.isPending
+                ? "Guardando y recalculando..."
+                : "Guardar Parámetros y Recalcular"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
