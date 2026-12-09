@@ -66,7 +66,7 @@ logger = logging.getLogger(__name__)
 
 REFERENCE_FILE = Path(__file__).resolve().parent / "mock_data" / "real_squads_2026_27.json"
 # Bump when the simulation changes so existing demo databases are rebuilt on start-up.
-SIMULATION_VERSION = "sim-2"
+SIMULATION_VERSION = "sim-3"
 MOCK_DATASET_KEY = "mock_dataset_version"
 MOCK_SEEDED_AT_KEY = "mock_seeded_at"
 # Where the last rebuild copied data that was not the demo's (see _backup_non_demo_data).
@@ -899,7 +899,12 @@ def _backup_non_demo_data(db: Session, now: datetime) -> Path | None:
     from them may hold real fixtures, odds and paper bets. Returns the copy's path, or None
     when the file only holds demo data (or is not a file).
     """
-    if db.query(League.id).filter(~League.external_id.like("mock_%")).first() is None:
+    if (
+        db.query(League.id)
+        .filter(League.external_id.is_(None) | ~League.external_id.like("mock_%"))
+        .first()
+        is None
+    ):
         return None
     bind = db.get_bind()
     database = bind.url.database if bind.url.get_backend_name() == "sqlite" else None

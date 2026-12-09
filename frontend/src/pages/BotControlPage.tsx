@@ -249,7 +249,7 @@ export function BotControlPage() {
 
   const [form, setForm] = useState<BotSettingsUpdate>({
     dixon_coles_rho: -0.1,
-    bayesian_prior_n0: 5,
+    bayesian_prior_n0: 10,
     kelly_fraction: 0.25,
     max_stake_pct: 0.05,
     min_ev_threshold: 0.03,
@@ -522,7 +522,7 @@ export function BotControlPage() {
                 step="0.5"
                 min={0}
                 max={50}
-                value={form.bayesian_prior_n0 ?? 5}
+                value={form.bayesian_prior_n0 ?? 10}
                 onChange={(e) =>
                   setForm((f) => ({ ...f, bayesian_prior_n0: Number(e.target.value) }))
                 }

@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 # data_mode is not stored here: the .env file (DATA_MODE) is its only source of truth.
 DEFAULT_SETTINGS: dict[str, str] = {
     "dixon_coles_rho": "-0.10",
-    "bayesian_prior_n0": "5.0",
+    "bayesian_prior_n0": "10.0",
     "kelly_fraction": "0.25",
     "max_stake_pct": "0.05",
     "min_ev_threshold": "0.03",
@@ -314,6 +314,9 @@ def compute_team_strengths(
     away_gf: dict[int, list[float]] = defaultdict(list)
     away_ga: dict[int, list[float]] = defaultdict(list)
     away_days: dict[int, list[float]] = defaultdict(list)
+    all_gf_norm: dict[int, list[float]] = defaultdict(list)
+    all_ga_norm: dict[int, list[float]] = defaultdict(list)
+    all_days: dict[int, list[float]] = defaultdict(list)
 
     for m in finished_matches:
         dt_days = max(0.0, (ref_time - _ensure_utc(m.kickoff_utc)).total_seconds() / 86400.0)
@@ -328,18 +331,37 @@ def compute_team_strengths(
         away_ga[m.away_team_id].append(hg)
         away_days[m.away_team_id].append(dt_days)
 
+        all_gf_norm[m.home_team_id].append(hg / league_home_avg)
+        all_ga_norm[m.home_team_id].append(ag / league_away_avg)
+        all_days[m.home_team_id].append(dt_days)
+
+        all_gf_norm[m.away_team_id].append(ag / league_away_avg)
+        all_ga_norm[m.away_team_id].append(hg / league_home_avg)
+        all_days[m.away_team_id].append(dt_days)
+
     team_ratings: dict[int, dict[str, float | int]] = {}
+    venue_n0 = 3.0 * n0
     for team in teams:
         tid = team.id
+        g_gf_avg, g_n = weighted_team_average(all_gf_norm[tid], all_days[tid], xi=xi)
+        g_ga_avg, _ = weighted_team_average(all_ga_norm[tid], all_days[tid], xi=xi)
+        g_att = bayesian_shrinkage(g_gf_avg, g_n, 1.0, n0=n0)
+        g_def = bayesian_shrinkage(g_ga_avg, g_n, 1.0, n0=n0)
+
+        att_home_prior = g_att * league_home_avg
+        def_home_prior = g_def * league_away_avg
+        att_away_prior = g_att * league_away_avg
+        def_away_prior = g_def * league_home_avg
+
         h_gf_avg, h_n = weighted_team_average(home_gf[tid], home_days[tid], xi=xi)
         h_ga_avg, _ = weighted_team_average(home_ga[tid], home_days[tid], xi=xi)
         a_gf_avg, a_n = weighted_team_average(away_gf[tid], away_days[tid], xi=xi)
         a_ga_avg, _ = weighted_team_average(away_ga[tid], away_days[tid], xi=xi)
 
-        att_home = bayesian_shrinkage(h_gf_avg, h_n, league_home_avg, n0=n0)
-        def_home = bayesian_shrinkage(h_ga_avg, h_n, league_away_avg, n0=n0)
-        att_away = bayesian_shrinkage(a_gf_avg, a_n, league_away_avg, n0=n0)
-        def_away = bayesian_shrinkage(a_ga_avg, a_n, league_home_avg, n0=n0)
+        att_home = bayesian_shrinkage(h_gf_avg, h_n, att_home_prior, n0=venue_n0)
+        def_home = bayesian_shrinkage(h_ga_avg, h_n, def_home_prior, n0=venue_n0)
+        att_away = bayesian_shrinkage(a_gf_avg, a_n, att_away_prior, n0=venue_n0)
+        def_away = bayesian_shrinkage(a_ga_avg, a_n, def_away_prior, n0=venue_n0)
 
         team_ratings[tid] = {
             "attack_home": att_home,

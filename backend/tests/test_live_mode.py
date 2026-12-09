@@ -939,8 +939,9 @@ def test_finished_match_predictions_use_only_pre_kickoff_data(db: Session) -> No
 
     target = next(m for m in matches if m.matchday == 10)
     assert target.id in preds
-    leak_free = bot_engine.compute_team_strengths(db, league.id, n0=5.0, before_dt=target.kickoff_utc)
-    full_season = bot_engine.compute_team_strengths(db, league.id, n0=5.0)
+    n0 = bot_engine.get_settings_dict(db)["bayesian_prior_n0"]
+    leak_free = bot_engine.compute_team_strengths(db, league.id, n0=n0, before_dt=target.kickoff_utc)
+    full_season = bot_engine.compute_team_strengths(db, league.id, n0=n0)
 
     def lam(strengths: dict[str, Any]) -> float:
         h = strengths["teams"][target.home_team_id]

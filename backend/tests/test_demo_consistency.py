@@ -812,3 +812,14 @@ def test_void_paper_bet_does_not_dilute_roi(demo: tuple[TestClient, sessionmaker
         with session_factory() as db:
             db.query(PaperBet).filter(PaperBet.id == void_id).delete()
             db.commit()
+
+
+def test_backfill_1x2_brier_beats_uniform_baseline(demo: tuple[TestClient, sessionmaker]) -> None:
+    """R-25 regression guard: leak-free hierarchical model beats uniform 1X2 (2/3 = 0.6667)."""
+    client, _ = demo
+    metrics = client.get("/api/paper-bets/metrics").json()
+    brier = metrics["brier_score_1x2"]
+    assert brier is not None
+    assert brier < 2.0 / 3.0
+    radar = client.get("/api/value-bets").json()["items"]
+    assert 10 <= len(radar) <= 120
