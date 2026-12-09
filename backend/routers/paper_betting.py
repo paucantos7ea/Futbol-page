@@ -286,8 +286,11 @@ OVER_UNDER = frozenset({"OVER", "UNDER"})
 def _validate_bet_selection(payload: PaperBetCreate) -> None:
     """Only accept bets the settlement knows how to grade (else they stay PENDING forever)."""
     market = payload.market
+    line = payload.line
+    if line is not None and (not math.isfinite(line) or line < 0):
+        raise HTTPException(status_code=400, detail=f"Línea no válida: {line}.")
     if market in PLAYER_PROP_MARKET_STAT:
-        if payload.player_id is None or payload.line is None or payload.selection not in OVER_UNDER:
+        if payload.player_id is None or line is None or payload.selection not in OVER_UNDER:
             raise HTTPException(
                 status_code=400,
                 detail="Un player prop necesita jugador, línea y selección OVER o UNDER.",
@@ -300,14 +303,17 @@ def _validate_bet_selection(payload: PaperBetCreate) -> None:
             market_line = float(market.split("_", 1)[1])
         except ValueError:
             market_line = math.nan
-        if (
-            not math.isfinite(market_line)
-            or payload.selection not in OVER_UNDER
-            or (payload.line is not None and payload.line != market_line)
-        ):
+        if not math.isfinite(market_line) or market_line < 0:
+            raise HTTPException(status_code=400, detail=f"Mercado no soportado: {market}.")
+        if payload.selection not in OVER_UNDER:
             raise HTTPException(
                 status_code=400,
                 detail=f"Selección {payload.selection} no válida para {market}.",
+            )
+        if line is not None and line != market_line:
+            raise HTTPException(
+                status_code=400,
+                detail=f"La línea {line:g} no coincide con el mercado {market}.",
             )
         return
     allowed = MATCH_MARKET_SELECTIONS.get(market)
@@ -318,6 +324,8 @@ def _validate_bet_selection(payload: PaperBetCreate) -> None:
             status_code=400,
             detail=f"Selección {payload.selection} no válida para {market}.",
         )
+    if line is not None:
+        raise HTTPException(status_code=400, detail=f"El mercado {market} no lleva línea.")
 
 
 @router.post("/paper-bets", response_model=PaperBetOut, status_code=201)

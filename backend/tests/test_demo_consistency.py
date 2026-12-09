@@ -454,6 +454,70 @@ def test_paper_bets_only_before_kickoff(demo: tuple[TestClient, sessionmaker]) -
     assert res.status_code == 400
 
 
+def test_paper_bets_reject_incoherent_selections(demo: tuple[TestClient, sessionmaker]) -> None:
+    """A bet the settlement cannot grade is refused with a reason instead of staying PENDING."""
+    client, session_factory = demo
+    scheduled = client.get("/api/matches", params={"status": "SCHEDULED"}).json()[0]
+    with session_factory() as db:
+        home_player = (
+            db.query(Player).filter(Player.team_id == scheduled["home_team"]["id"]).first()
+        )
+        assert home_player is not None
+        home_player_id = home_player.id
+    base = {
+        "match_id": scheduled["id"],
+        "bookmaker": "Pinnacle",
+        "odd_taken": 2.0,
+        "prob_bot": 0.5,
+    }
+    refused = {
+        "1X2 con OVER": {"market": "1X2", "selection": "OVER"},
+        "1X2 con línea": {"market": "1X2", "selection": "HOME", "line": 2.5},
+        "BTTS con HOME": {"market": "BTTS", "selection": "HOME"},
+        "OU con HOME": {"market": "OU_2.5", "selection": "HOME"},
+        "OU con otra línea": {"market": "OU_2.5", "selection": "OVER", "line": 3.5},
+        "OU sin número": {"market": "OU_x", "selection": "OVER"},
+        "mercado desconocido": {"market": "DOUBLE_CHANCE", "selection": "1X"},
+        "prop sin jugador": {"market": "PLAYER_SHOTS", "selection": "OVER", "line": 1.5},
+        "prop sin línea": {"market": "PLAYER_SHOTS", "selection": "OVER", "player_id": home_player_id},
+        "prop con YES": {
+            "market": "PLAYER_SHOTS", "selection": "YES", "line": 1.5, "player_id": home_player_id,
+        },
+        "prop con línea negativa": {
+            "market": "PLAYER_SHOTS", "selection": "OVER", "line": -1.0, "player_id": home_player_id,
+        },
+        "jugador en mercado de equipo": {
+            "market": "1X2", "selection": "HOME", "player_id": home_player_id,
+        },
+    }
+    for label, fields in refused.items():
+        res = client.post("/api/paper-bets", json={**base, **fields})
+        assert res.status_code == 400, (label, res.status_code, res.text)
+        assert res.json()["detail"], label
+    wrong_line = client.post(
+        "/api/paper-bets", json={**base, "market": "OU_2.5", "selection": "OVER", "line": 3.5}
+    )
+    assert "línea" in wrong_line.json()["detail"]
+
+    accepted = [
+        {"market": "1X2", "selection": "DRAW"},
+        {"market": "BTTS", "selection": "NO"},
+        {"market": "OU_2.5", "selection": "UNDER"},
+        {"market": "OU_2.5", "selection": "OVER", "line": 2.5},
+        {"market": "PLAYER_SHOTS", "selection": "UNDER", "line": 1.5, "player_id": home_player_id},
+    ]
+    created: list[int] = []
+    try:
+        for fields in accepted:
+            res = client.post("/api/paper-bets", json={**base, **fields})
+            assert res.status_code == 201, (fields, res.text)
+            created.append(res.json()["id"])
+    finally:
+        with session_factory() as db:
+            db.query(PaperBet).filter(PaperBet.id.in_(created)).delete(synchronize_session=False)
+            db.commit()
+
+
 def test_radar_hides_matches_that_already_started(demo: tuple[TestClient, sessionmaker]) -> None:
     client, session_factory = demo
     radar = client.get("/api/value-bets").json()["items"]
