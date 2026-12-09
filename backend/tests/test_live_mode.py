@@ -1223,3 +1223,208 @@ def test_live_tables_and_totals_count_only_the_configured_season(
     db.commit()
     rounds = {m.external_id: m.matchday for m in db.query(Match).filter(Match.league_id == league.id)}
     assert (rounds["espn:ts-m4"], rounds["espn:ts-m5"]) == (1, 2)  # the count restarts
+
+
+# ---------------------------------------------------------------------------------------------
+# Error isolation (R-30 / V-45), post-grace detail guard (R-22), and availability (R-20)
+# ---------------------------------------------------------------------------------------------
+def test_espn_bad_event_rolls_back_isolated_and_expires_cache_in_range_and_daily_fallback(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.services.api_clients.espn_client import EspnClient as _EspnClient
+
+    good = _espn_event("9901", NOW - timedelta(days=2), ("97", "Osasuna", "OSA"), ("3751", "Elche", "ELC"), True, (2, 1))
+    bad = _espn_event("9902", NOW - timedelta(days=2), ("93", "Athletic Club", "ATH"), ("86", "Real Madrid", "RMA"), True, (0, 0))
+    calls: list[str] = []
+    fail_bad = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        parts = request.url.path.split("/")
+        slug, kind = parts[-2], parts[-1]
+        if slug != "esp.1":
+            return httpx.Response(200, json={"events": []} if kind == "scoreboard" else {"athletes": []})
+        if kind == "scoreboard":
+            dates = request.url.params.get("dates", "")
+            if "-" in dates:
+                return httpx.Response(400, json={"message": "range unsupported"})
+            if not dates:
+                return httpx.Response(200, json={"leagues": [{"calendar": [good["date"][:10] + "T07:00Z"]}], "events": []})
+            if dates == (NOW - timedelta(days=2)).strftime("%Y%m%d"):
+                return httpx.Response(200, json={"events": [good, bad]})
+            return httpx.Response(200, json={"events": []})
+        if kind == "summary":
+            return httpx.Response(200, json=_espn_summary("97", "3751", "p9901-"))
+        return httpx.Response(200, json={"athletes": []})
+
+    orig_ingest = _EspnClient._ingest_event
+
+    def flaky_ingest(self: _EspnClient, session: Session, league_id: int, event: dict[str, Any], rep: SyncReport) -> None:
+        if fail_bad and event.get("id") == "9902":
+            # Mutate session and report counters before failing to verify rollback + counter restore.
+            rep.matches_created += 99
+            raise RuntimeError("boom on event 9902")
+        return orig_ingest(self, session, league_id, event, rep)
+
+    monkeypatch.setattr(_EspnClient, "_ingest_event", flaky_ingest)
+    _EspnClient._range_unsupported.clear()
+    try:
+        report1 = SyncReport(provider="espn")
+        with _EspnClient(transport=httpx.MockTransport(handler), request_delay_seconds=0) as client:
+            client.sync(db, report1)
+
+        # Good event 9901 was committed, bad event 9902 rolled back without inflating counters.
+        assert db.query(Match).filter(Match.external_id == "espn:9901").count() == 1
+        assert db.query(Match).filter(Match.external_id == "espn:9902").count() == 0
+        assert report1.matches_created == 1
+        assert any("9902" in err for err in report1.errors)
+
+        # Next cycle must re-fetch the expired daily-fallback batch and ingest 9902 cleanly.
+        fail_bad = False
+        calls.clear()
+        report2 = SyncReport(provider="espn")
+        with _EspnClient(transport=httpx.MockTransport(handler), request_delay_seconds=0) as client:
+            client.sync(db, report2)
+        assert db.query(Match).filter(Match.external_id == "espn:9902").count() == 1
+        assert any("dates=" + (NOW - timedelta(days=2)).strftime("%Y%m%d") in c for c in calls)
+    finally:
+        _EspnClient._range_unsupported.clear()
+
+
+def test_espn_failed_summary_and_roster_expire_cache(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.services.api_clients.espn_client import EspnClient as _EspnClient
+
+    ev = _espn_event("9910", NOW - timedelta(days=2), ("97", "Osasuna", "OSA"), ("3751", "Elche", "ELC"), True, (1, 0))
+    calls: list[str] = []
+    fail_summary = True
+    fail_roster = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        parts = request.url.path.split("/")
+        if parts[-1] == "roster":
+            return httpx.Response(200, json={"athletes": [_roster_athlete("a1", "Player One")]})
+        slug, kind = parts[-2], parts[-1]
+        if slug != "esp.1":
+            return httpx.Response(200, json={"events": []})
+        if kind == "scoreboard":
+            dates = request.url.params.get("dates", "")
+            return httpx.Response(200, json={"events": [ev] if _in_range(ev, dates) else []})
+        if kind == "summary":
+            return httpx.Response(200, json=_espn_summary("97", "3751", "p9910-"))
+        return httpx.Response(404, json={})
+
+    orig_summary = _EspnClient._ingest_summary
+    orig_roster = _EspnClient._apply_roster
+
+    def flaky_summary(self: _EspnClient, session: Session, match: Match, payload: dict[str, Any]) -> int:
+        if fail_summary:
+            raise ValueError("corrupt summary")
+        return orig_summary(self, session, match, payload)
+
+    def flaky_roster(self: _EspnClient, session: Session, team: Team, athletes: list[dict[str, Any]], now: datetime) -> bool:
+        if fail_roster and team.external_id == "espn:97":
+            raise ValueError("corrupt roster")
+        return orig_roster(self, session, team, athletes, now)
+
+    monkeypatch.setattr(_EspnClient, "_ingest_summary", flaky_summary)
+    monkeypatch.setattr(_EspnClient, "_apply_roster", flaky_roster)
+    _EspnClient._range_unsupported.clear()
+    try:
+        r1 = SyncReport(provider="espn")
+        with _EspnClient(transport=httpx.MockTransport(handler), request_delay_seconds=0) as client:
+            client.sync(db, r1)
+        assert r1.match_details_fetched == 0
+        assert any("summary" in e for e in r1.errors)
+        assert any("roster" in e for e in r1.errors)
+
+        fail_summary = False
+        fail_roster = False
+        calls.clear()
+        r2 = SyncReport(provider="espn")
+        with _EspnClient(transport=httpx.MockTransport(handler), request_delay_seconds=0) as client:
+            client.sync(db, r2)
+        assert r2.match_details_fetched == 1
+        assert any("/summary?event=9910" in c for c in calls)
+        assert any("/teams/97/roster" in c for c in calls)
+    finally:
+        _EspnClient._range_unsupported.clear()
+
+
+def test_espn_stops_refetching_old_statless_matches_after_grace_and_defaults_zero_yellows(
+    db: Session,
+) -> None:
+    from backend.services.api_clients.espn_client import EspnClient as _EspnClient
+
+    old_ko = NOW - timedelta(days=20)
+    ev = _espn_event("9920", old_ko, ("97", "Osasuna", "OSA"), ("3751", "Elche", "ELC"), True, (0, 0))
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        parts = request.url.path.split("/")
+        if parts[-1] == "roster":
+            return httpx.Response(200, json={"athletes": []})
+        slug, kind = parts[-2], parts[-1]
+        if slug != "esp.1":
+            return httpx.Response(200, json={"events": []})
+        if kind == "scoreboard":
+            dates = request.url.params.get("dates", "")
+            return httpx.Response(200, json={"events": [ev] if _in_range(ev, dates) else []})
+        if kind == "summary":
+            # Team box score present without yellowCards, and empty rosters (no player stats).
+            return httpx.Response(
+                200,
+                json={
+                    "boxscore": {
+                        "teams": [
+                            {"team": {"id": "97"}, "homeAway": "home", "statistics": [{"name": "totalShots", "displayValue": "7"}]},
+                            {"team": {"id": "3751"}, "homeAway": "away", "statistics": [{"name": "totalShots", "displayValue": "5"}]},
+                        ]
+                    },
+                    "rosters": [],
+                },
+            )
+        return httpx.Response(404, json={})
+
+    _EspnClient._range_unsupported.clear()
+    try:
+        r1 = SyncReport(provider="espn")
+        with _EspnClient(transport=httpx.MockTransport(handler), request_delay_seconds=0) as client:
+            client.sync(db, r1)
+        m = db.query(Match).filter(Match.external_id == "espn:9920").one()
+        assert m.home_yellow_cards == 0
+        assert m.away_yellow_cards == 0
+        assert sum(1 for c in calls if "/summary" in c) == 1
+
+        # Expire cache TTL manually to simulate >12h passing; R-22 guard must still skip re-fetching!
+        for row in db.query(ApiCacheLog).all():
+            row.expires_at = NOW - timedelta(hours=1)
+        db.commit()
+
+        calls.clear()
+        r2 = SyncReport(provider="espn")
+        with _EspnClient(transport=httpx.MockTransport(handler), request_delay_seconds=0) as client:
+            client.sync(db, r2)
+        assert sum(1 for c in calls if "/summary" in c) == 0
+    finally:
+        _EspnClient._range_unsupported.clear()
+
+
+def test_espn_parse_availability_does_not_downgrade_out_from_short_comment() -> None:
+    athlete = _roster_athlete(
+        "99",
+        "Injured Star",
+        injuries=[
+            {
+                "status": "Out",
+                "shortComment": "Not probable to return before the end of the season.",
+                "details": {"type": "ACL", "detail": "Knee"},
+            }
+        ],
+    )
+    availability, note = parse_availability(athlete)
+    assert availability == "injured"
+    assert note is not None and "Out" in note

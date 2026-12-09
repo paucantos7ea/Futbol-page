@@ -135,8 +135,13 @@ class BaseFootballClient:
         # Providers bill successful calls; rejected ones (401, 429, 5xx...) cost nothing unless
         # the provider's own cost header says otherwise.
         spent = credits if 200 <= response.status_code < 300 else 0
-        if self.cost_header and headers.get(self.cost_header, "").strip().isdigit():
-            spent = int(headers[self.cost_header].strip())
+        if self.cost_header:
+            raw_cost = headers.get(self.cost_header, "").strip()
+            if raw_cost:
+                try:
+                    spent = max(0, int(float(raw_cost)))
+                except ValueError:
+                    pass
         if self.remaining_header:
             raw_remaining = headers.get(self.remaining_header, "").strip()
             try:

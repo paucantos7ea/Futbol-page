@@ -20,6 +20,7 @@ from backend.config import settings
 from backend.models import Match, Player, Team
 from backend.services.api_clients.base import ApiResult, BaseFootballClient
 from backend.services.api_clients.ingest_utils import (
+    PLAYER_STATS_GRACE,
     ROSTER_MIN_ATHLETES,
     SyncReport,
     assign_matchdays_by_order,
@@ -39,8 +40,9 @@ from backend.services.cache_guard import (
     TTL_MATCHES_STATS,
     TTL_ROSTERS,
     expire_cached_call,
+    has_successful_call_since,
 )
-from backend.services.season import season_bounds, season_team_ids
+from backend.services.season import in_season, season_bounds, season_team_ids
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +70,6 @@ CANCELLED_STATUS_NAMES = {
     "STATUS_ABANDONED",
     "STATUS_SUSPENDED",
     "STATUS_FORFEIT",
-    "STATUS_DELAYED",
 }
 
 _CLOCK_RE = re.compile(r"(\d+)(?:'\s*)?(?:\+\s*(\d+))?")
@@ -166,12 +167,14 @@ def parse_availability(athlete: dict[str, Any]) -> tuple[str, str | None]:
     """Map an ESPN roster athlete's injuries / status to (availability, short note)."""
     raw_injuries = athlete.get("injuries")
     injuries = [i for i in raw_injuries if isinstance(i, dict)] if isinstance(raw_injuries, list) else []
-    words: list[str] = []
+    explicit_words: list[str] = []
+    comment_words: list[str] = []
     note_parts: list[str] = []
 
-    def add(value: Any, to_note: bool = False) -> None:
+    def add(value: Any, *, to_note: bool = False, is_comment: bool = False) -> None:
         if isinstance(value, str) and value.strip():
-            words.append(value.strip().lower())
+            target = comment_words if is_comment else explicit_words
+            target.append(value.strip().lower())
             if to_note and value.strip() not in note_parts:
                 note_parts.append(value.strip())
 
@@ -192,16 +195,22 @@ def parse_availability(athlete: dict[str, Any]) -> tuple[str, str | None]:
             return_date = details.get("returnDate")
             if isinstance(return_date, str) and return_date[:10]:
                 note_parts.append(f"vuelta prevista {return_date[:10]}")
-        add(injury.get("shortComment"), to_note=not note_parts)
+        add(injury.get("shortComment"), to_note=not note_parts, is_comment=True)
 
     status = athlete.get("status")
     status_type = str(status.get("type") or "").lower() if isinstance(status, dict) else ""
-    text = " ".join(words)
+    explicit_text = " ".join(explicit_words)
+    comment_text = " ".join(comment_words)
+    all_text = f"{explicit_text} {comment_text}".strip()
     note = " · ".join(note_parts)[:255] or None
-    if "suspen" in text or status_type == "suspended":
+    if "suspen" in all_text or status_type == "suspended":
         return "suspended", note
     if injuries:
-        if any(word in text for word in _DOUBTFUL_WORDS):
+        if any(word in explicit_text for word in _DOUBTFUL_WORDS):
+            return "doubtful", note
+        if not any(word in explicit_text for word in ("out", "injur")) and any(
+            word in comment_text for word in _DOUBTFUL_WORDS
+        ):
             return "doubtful", note
         return "injured", note
     if status_type in {"injured", "injury", "out"}:
@@ -298,7 +307,7 @@ class EspnClient(BaseFootballClient):
             windows.append((recent_start, recent_end, TTL_RECENT_WINDOW))
         return windows
 
-    def _fetch_events(
+    def _fetch_event_batches(
         self,
         db: Session,
         slug: str,
@@ -306,7 +315,7 @@ class EspnClient(BaseFootballClient):
         end: date,
         ttl: int,
         report: SyncReport,
-    ) -> list[dict[str, Any]] | None:
+    ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]] | None:
         if slug in self._range_unsupported:
             return self._fetch_events_by_day(db, slug, start, end, ttl, report)
         params = self._window_params(start, end)
@@ -314,7 +323,7 @@ class EspnClient(BaseFootballClient):
         if result.status == "cached":
             return []
         if result.ok and isinstance(result.payload, dict):
-            return self._events_of(result.payload)
+            return [(params, self._events_of(result.payload))]
         if self._blocked or result.status == "quota":
             return None  # already reported by _request
         if result.http_status in {400, 404, 422}:
@@ -356,20 +365,21 @@ class EspnClient(BaseFootballClient):
         end: date,
         ttl: int,
         report: SyncReport,
-    ) -> list[dict[str, Any]] | None:
+    ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]] | None:
         days = [d for d in self._calendar_days(db, slug, report) if start <= d <= end]
         if not days:
             return None
-        events: list[dict[str, Any]] = []
+        batches: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
         for day in days:
+            day_params = {"dates": f"{day:%Y%m%d}"}
             result = self._request(
-                db, f"/{slug}/scoreboard", {"dates": f"{day:%Y%m%d}"}, ttl, report
+                db, f"/{slug}/scoreboard", day_params, ttl, report
             )
             if result.ok and isinstance(result.payload, dict):
-                events.extend(self._events_of(result.payload))
+                batches.append((day_params, self._events_of(result.payload)))
             if self._blocked:
                 break
-        return events
+        return batches
 
     def _ingest_event(self, db: Session, league_id: int, event: dict[str, Any], report: SyncReport) -> None:
         event_id = event.get("id")
@@ -548,6 +558,7 @@ class EspnClient(BaseFootballClient):
                 db.commit()
             except Exception as exc:  # unexpected payload shape: keep the cycle alive
                 db.rollback()
+                expire_cached_call(db, self.provider, f"/{slug}/teams/{team_ext}/roster", {})
                 logger.warning("ESPN roster %s could not be ingested: %s", team_ext, exc)
                 report.add_error(f"ESPN roster {team.name}: {exc.__class__.__name__}")
 
@@ -582,6 +593,8 @@ class EspnClient(BaseFootballClient):
                 "corners": to_int(stats.get("wonCorners")),
                 "yellow_cards": to_int(stats.get("yellowCards")),
             }
+            if values["yellow_cards"] is None and stats:
+                values["yellow_cards"] = 0
             for key, val in values.items():
                 if val is not None:
                     setattr(match, f"{side}_{key}", val)
@@ -636,24 +649,35 @@ class EspnClient(BaseFootballClient):
             return 0
         return replace_player_match_stats(db, match, rows)
 
-    def _matches_missing_details(self, db: Session, league_id: int) -> list[Match]:
+    def _matches_missing_details(self, db: Session, league_id: int, slug: str) -> list[Match]:
         finished = (
             db.query(Match)
             .filter(
                 Match.league_id == league_id,
                 Match.status == "FINISHED",
                 Match.external_id.like("espn:%"),
+                *in_season(Match.kickoff_utc),
             )
             .order_by(Match.kickoff_utc.desc())
             .all()
         )
         sides = sides_with_player_stats(db, [m.id for m in finished])
         now = datetime.now(timezone.utc)
-        return [
-            m
-            for m in finished
-            if m.home_yellow_cards is None or needs_player_stats(m, sides.get(m.id, 0), now)
-        ]
+        pending: list[Match] = []
+        for m in finished:
+            side_count = sides.get(m.id, 0)
+            if m.home_yellow_cards is not None and not needs_player_stats(m, side_count, now):
+                continue
+            kickoff = m.kickoff_utc.replace(tzinfo=timezone.utc) if m.kickoff_utc.tzinfo is None else m.kickoff_utc.astimezone(timezone.utc)
+            grace_end = kickoff + PLAYER_STATS_GRACE
+            if now >= grace_end and side_count == 0:
+                event_id = (m.external_id or "").split(":", 1)[-1]
+                if has_successful_call_since(
+                    db, self.provider, f"/{slug}/summary", {"event": event_id}, grace_end
+                ):
+                    continue
+            pending.append(m)
+        return pending
 
     # ------------------------------------------------------------------ entrypoint
     def sync(self, db: Session, report: SyncReport) -> SyncReport:
@@ -670,26 +694,29 @@ class EspnClient(BaseFootballClient):
             report.leagues += 1
             league_ids.append((league.id, spec["slug"]))
             for start, end, ttl in self._season_windows(today):
-                events = self._fetch_events(db, spec["slug"], start, end, ttl, report)
-                if events is None:
+                batches = self._fetch_event_batches(db, spec["slug"], start, end, ttl, report)
+                if batches is None:
                     if self._blocked:
                         break
                     continue
-                failed = False
-                for event in events:
-                    try:
-                        self._ingest_event(db, league.id, event, report)
-                        db.commit()
-                    except Exception as exc:  # one odd event must not drop the whole window
-                        db.rollback()
-                        failed = True
-                        logger.warning("ESPN event %s could not be ingested: %s", event.get("id"), exc)
-                        report.add_error(f"ESPN partido {event.get('id')}: {exc.__class__.__name__}")
-                if failed:
-                    # Ask for this window again next cycle instead of trusting the cache for days.
-                    expire_cached_call(
-                        db, self.provider, f"/{spec['slug']}/scoreboard", self._window_params(start, end)
-                    )
+                for batch_params, events in batches:
+                    failed = False
+                    for event in events:
+                        snap_counts = (report.teams_created, report.matches_created, report.matches_updated)
+                        try:
+                            self._ingest_event(db, league.id, event, report)
+                            db.commit()
+                        except Exception as exc:  # one odd event must not drop the whole window
+                            db.rollback()
+                            report.teams_created, report.matches_created, report.matches_updated = snap_counts
+                            failed = True
+                            logger.warning("ESPN event %s could not be ingested: %s", event.get("id"), exc)
+                            report.add_error(f"ESPN partido {event.get('id')}: {exc.__class__.__name__}")
+                    if failed:
+                        # Ask for this batch again next cycle instead of trusting the cache for days.
+                        expire_cached_call(
+                            db, self.provider, f"/{spec['slug']}/scoreboard", batch_params
+                        )
             db.flush()
             season_bounds_now = season_bounds()
             assign_matchdays_by_order(
@@ -703,7 +730,7 @@ class EspnClient(BaseFootballClient):
         budget = max(0, int(settings.STATS_MAX_DETAIL_REQUESTS_PER_CYCLE))
         missing: list[tuple[Match, str]] = []
         for league_id, slug in league_ids:
-            missing.extend((m, slug) for m in self._matches_missing_details(db, league_id))
+            missing.extend((m, slug) for m in self._matches_missing_details(db, league_id, slug))
         # Most recent first: recent form matters most and pending paper bets settle sooner.
         missing.sort(key=lambda item: item[0].kickoff_utc, reverse=True)
         fetched = 0
@@ -711,8 +738,9 @@ class EspnClient(BaseFootballClient):
             if fetched >= budget or self._blocked:
                 break
             event_id = (match.external_id or "").split(":", 1)[-1]
+            summary_params = {"event": event_id}
             result = self._request(
-                db, f"/{slug}/summary", {"event": event_id}, TTL_MATCHES_STATS, report
+                db, f"/{slug}/summary", summary_params, TTL_MATCHES_STATS, report
             )
             if result.status == "cached":
                 continue
@@ -720,11 +748,13 @@ class EspnClient(BaseFootballClient):
             if not result.ok or not isinstance(result.payload, dict):
                 continue
             try:
-                report.player_stats_rows += self._ingest_summary(db, match, result.payload)
-                report.match_details_fetched += 1
+                rows_added = self._ingest_summary(db, match, result.payload)
                 db.commit()
+                report.player_stats_rows += rows_added
+                report.match_details_fetched += 1
             except Exception as exc:  # unexpected payload shape: keep the cycle alive
                 db.rollback()
+                expire_cached_call(db, self.provider, f"/{slug}/summary", summary_params)
                 logger.warning("ESPN summary %s could not be ingested: %s", event_id, exc)
                 report.add_error(f"ESPN summary {event_id}: {exc.__class__.__name__}")
         report.pending_match_details = max(0, len(missing) - report.match_details_fetched)

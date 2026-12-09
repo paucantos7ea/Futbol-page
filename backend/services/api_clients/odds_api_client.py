@@ -207,6 +207,9 @@ class OddsApiClient(BaseFootballClient):
 
     cost_header = "x-requests-last"
     remaining_header = "x-requests-remaining"
+    # Known Odds API event ids per (db_url, sport_key) -> {match_id: (odds_event_id, commence_utc)}
+    # so player props can refresh on their own 6h/48h TTL even while featured /odds is cached.
+    _cached_prop_targets: dict[tuple[str, str], dict[int, tuple[str, datetime]]] = {}
 
     def __init__(self, transport: httpx.BaseTransport | None = None) -> None:
         self.api_key = settings.THE_ODDS_API_KEY.strip()
@@ -273,7 +276,18 @@ class OddsApiClient(BaseFootballClient):
                 },
             )
             self._account(report, result)
+            db_key = (str(db.get_bind().url), sport_key)
             if result.status == "cached":
+                known = self._cached_prop_targets.get(db_key, {})
+                cand_by_id = {m.id: m for m in candidates}
+                horizon = now + timedelta(hours=settings.ODDS_PROPS_HOURS_AHEAD)
+                cached_targets = [
+                    (ev_id, cand_by_id[mid])
+                    for mid, (ev_id, commence) in known.items()
+                    if mid in cand_by_id and now <= commence <= horizon
+                ]
+                if settings.odds_player_props_enabled and cached_targets:
+                    self._sync_player_props(db, sport_key, cached_targets, report, now)
                 continue
             if result.status == "quota":
                 report.notes.append(
@@ -285,6 +299,7 @@ class OddsApiClient(BaseFootballClient):
                 continue
 
             prop_targets: list[tuple[str, Match]] = []
+            sport_known = self._cached_prop_targets.setdefault(db_key, {})
             for event in result.payload:
                 if not isinstance(event, dict):
                     continue
@@ -311,12 +326,10 @@ class OddsApiClient(BaseFootballClient):
                             outcomes=mkt.get("outcomes", []) or [],
                             captured_at=now,
                         )
-                if (
-                    event.get("id")
-                    and commence is not None
-                    and now <= commence <= now + timedelta(hours=settings.ODDS_PROPS_HOURS_AHEAD)
-                ):
-                    prop_targets.append((str(event["id"]), match))
+                if event.get("id") and commence is not None:
+                    sport_known[match.id] = (str(event["id"]), commence)
+                    if now <= commence <= now + timedelta(hours=settings.ODDS_PROPS_HOURS_AHEAD):
+                        prop_targets.append((str(event["id"]), match))
             db.commit()
 
             if settings.odds_player_props_enabled and prop_targets:

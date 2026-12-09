@@ -13,6 +13,7 @@ from backend.config import settings
 from backend.models import Match, Player
 from backend.services.api_clients.base import BaseFootballClient
 from backend.services.api_clients.ingest_utils import (
+    PLAYER_STATS_GRACE,
     SyncReport,
     map_position,
     needs_player_stats,
@@ -26,6 +27,7 @@ from backend.services.api_clients.ingest_utils import (
     upsert_team,
 )
 from backend.services.cache_guard import TTL_LEAGUES_SQUADS, TTL_MATCHES_STATS, can_spend_quota
+from backend.services.season import in_season
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +250,11 @@ class FootballStatsClient(BaseFootballClient):
             db.flush()
             report.matches_created += 1
         else:
-            changed = match.status != status_str or match.home_goals != home_goals
+            changed = (
+                match.status != status_str
+                or match.home_goals != home_goals
+                or match.away_goals != away_goals
+            )
             match.matchday = matchday
             match.kickoff_utc = kickoff_dt
             match.status = status_str
@@ -355,17 +361,24 @@ class FootballStatsClient(BaseFootballClient):
     def _sync_api_football_details(self, db: Session, report: SyncReport) -> None:
         finished = (
             db.query(Match)
-            .filter(Match.status == "FINISHED", Match.external_id.like("api_football:%"))
+            .filter(
+                Match.status == "FINISHED",
+                Match.external_id.like("api_football:%"),
+                *in_season(Match.kickoff_utc),
+            )
             .order_by(Match.kickoff_utc.desc())
             .all()
         )
         sides = sides_with_player_stats(db, [m.id for m in finished])
         now = datetime.now(timezone.utc)
-        missing = [
-            m
-            for m in finished
-            if m.home_shots is None or needs_player_stats(m, sides.get(m.id, 0), now)
-        ]
+        missing = []
+        for m in finished:
+            side_count = sides.get(m.id, 0)
+            if m.home_shots is None or needs_player_stats(m, side_count, now):
+                ko = m.kickoff_utc.replace(tzinfo=timezone.utc) if m.kickoff_utc.tzinfo is None else m.kickoff_utc.astimezone(timezone.utc)
+                if m.home_shots is not None and side_count == 0 and now >= ko + PLAYER_STATS_GRACE:
+                    continue
+                missing.append(m)
         if not missing:
             return
         by_fixture = {int((m.external_id or "0").split(":", 1)[-1]): m for m in missing}

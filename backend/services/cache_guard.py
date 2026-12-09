@@ -247,6 +247,30 @@ def expire_cached_call(
     return len(entries)
 
 
+def has_successful_call_since(
+    db: Session,
+    provider: str,
+    endpoint: str,
+    params: dict[str, Any] | None,
+    since_dt: datetime,
+) -> bool:
+    """Return True if a 2xx response for this call was logged at or after ``since_dt``."""
+    cutoff = _ensure_utc(since_dt)
+    row = (
+        db.query(ApiCacheLog.id)
+        .filter(
+            ApiCacheLog.provider == provider,
+            ApiCacheLog.endpoint == endpoint,
+            ApiCacheLog.params_hash == compute_params_hash(params),
+            ApiCacheLog.response_status >= 200,
+            ApiCacheLog.response_status < 300,
+            ApiCacheLog.fetched_at >= cutoff,
+        )
+        .first()
+    )
+    return row is not None
+
+
 def get_quota_usage(db: Session) -> list[dict[str, Any]]:
     """Return quota consumption summary for all configured external API providers."""
     now = datetime.now(timezone.utc)
