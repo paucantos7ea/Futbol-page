@@ -41,6 +41,7 @@ from backend.models import (
 from backend.services.api_clients.football_stats_client import build_stats_client
 from backend.services.api_clients.ingest_utils import PLAYER_STATS_GRACE, SyncReport
 from backend.services.api_clients.odds_api_client import OddsApiClient, OddsSyncReport
+from backend.services.season import in_season, season_team_ids
 
 logger = logging.getLogger(__name__)
 
@@ -1224,7 +1225,11 @@ def run_live_ingestion(db: Session) -> dict[str, Any]:
 
     other_sources = (
         db.query(Match.id)
-        .filter(~Match.external_id.like(f"{provider}:%"), ~Match.external_id.like("mock_%"))
+        .filter(
+            Match.external_id.isnot(None),
+            ~Match.external_id.like(f"{provider}:%"),
+            ~Match.external_id.like("mock_%"),
+        )
         .first()
     )
     if other_sources is not None:
@@ -1345,23 +1350,46 @@ def get_scheduler_state() -> dict[str, Any]:
     }
 
 
+def get_cycle_lock() -> threading.RLock:
+    """Return the process-wide reentrant lock guarding bot cycles and settings updates."""
+    return _cycle_lock
+
+
 def get_db_counts(db: Session) -> dict[str, int]:
-    """Return aggregate SQLite entity counts for BotStatusOut."""
+    """Return aggregate SQLite entity counts for BotStatusOut (season-scoped in live mode)."""
+    now = datetime.now(timezone.utc)
+    playing = season_team_ids()
+    teams_query = db.query(func.count(Team.id))
+    players_query = db.query(func.count(Player.id)).filter(Player.in_squad.is_(True))
+    if playing is not None:
+        teams_query = teams_query.filter(Team.id.in_(playing))
+        players_query = players_query.filter(Player.team_id.in_(playing))
+
     return {
         "leagues_count": int(db.query(func.count(League.id)).scalar() or 0),
-        "teams_count": int(db.query(func.count(Team.id)).scalar() or 0),
-        "players_count": int(db.query(func.count(Player.id)).scalar() or 0),
+        "teams_count": int(teams_query.scalar() or 0),
+        "players_count": int(players_query.scalar() or 0),
         "matches_finished": int(
-            db.query(func.count(Match.id)).filter(Match.status == "FINISHED").scalar() or 0
+            db.query(func.count(Match.id))
+            .filter(Match.status == "FINISHED", *in_season(Match.kickoff_utc))
+            .scalar()
+            or 0
         ),
         "matches_scheduled": int(
-            db.query(func.count(Match.id)).filter(Match.status == "SCHEDULED").scalar() or 0
+            db.query(func.count(Match.id))
+            .filter(
+                Match.status == "SCHEDULED",
+                Match.kickoff_utc > now,
+                *in_season(Match.kickoff_utc),
+            )
+            .scalar()
+            or 0
         ),
         # Same picks the radar lists: matches that have not kicked off yet.
         "active_value_bets": int(
             db.query(func.count(ValueBet.id))
             .join(Match, ValueBet.match_id == Match.id)
-            .filter(Match.status == "SCHEDULED", Match.kickoff_utc > datetime.now(timezone.utc))
+            .filter(Match.status == "SCHEDULED", Match.kickoff_utc > now)
             .scalar()
             or 0
         ),

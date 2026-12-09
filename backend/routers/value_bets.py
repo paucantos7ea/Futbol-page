@@ -84,7 +84,15 @@ def list_value_bets(
     last_run_at = sched_state["last_run_at"] or db.query(func.max(ValueBet.created_at)).scalar()
 
     bookmakers = sorted(
-        {row[0] for row in db.query(ValueBet.bookmaker).distinct().all() if row[0]}
+        {
+            row[0]
+            for row in db.query(ValueBet.bookmaker)
+            .join(Match, ValueBet.match_id == Match.id)
+            .filter(Match.status == "SCHEDULED", Match.kickoff_utc > now)
+            .distinct()
+            .all()
+            if row[0]
+        }
     )
 
     return ValueBetListResponse(

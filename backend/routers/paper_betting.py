@@ -176,7 +176,7 @@ def get_paper_bet_metrics(db: Session = Depends(get_db)) -> PaperBetMetricsOut:
         else None
     )
 
-    # Multiclass 1X2 Brier Score across finished matches with ModelPrediction
+    # Multiclass 1X2 Brier Score across finished matches with latest ModelPrediction
     pred_rows = (
         db.query(ModelPrediction, Match)
         .join(Match, ModelPrediction.match_id == Match.id)
@@ -185,11 +185,15 @@ def get_paper_bet_metrics(db: Session = Depends(get_db)) -> PaperBetMetricsOut:
             Match.home_goals.isnot(None),
             Match.away_goals.isnot(None),
         )
+        .order_by(ModelPrediction.calculated_at.asc(), ModelPrediction.id.asc())
         .all()
     )
+    latest_preds: dict[int, tuple[ModelPrediction, Match]] = {
+        match.id: (pred, match) for pred, match in pred_rows
+    }
     probs_1x2: list[list[float]] = []
     outcomes_1x2: list[int] = []
-    for pred, match in pred_rows:
+    for pred, match in latest_preds.values():
         s_p = pred.prob_home + pred.prob_draw + pred.prob_away
         if s_p <= 0.0:
             continue
@@ -289,10 +293,12 @@ MATCH_MARKET_SELECTIONS: dict[str, frozenset[str]] = {
 OVER_UNDER = frozenset({"OVER", "UNDER"})
 
 
-def _validate_bet_selection(payload: PaperBetCreate) -> None:
-    """Only accept bets the settlement knows how to grade (else they stay PENDING forever)."""
+def _validate_bet_selection(payload: PaperBetCreate) -> float | None:
+    """Only accept bets the settlement knows how to grade and return normalized line."""
     market = payload.market
     line = payload.line
+    if not payload.bookmaker.strip():
+        raise HTTPException(status_code=400, detail="La casa de apuestas es obligatoria.")
     if line is not None and (not math.isfinite(line) or line < 0):
         raise HTTPException(status_code=400, detail=f"Línea no válida: {line}.")
     if market in PLAYER_PROP_MARKET_STAT:
@@ -301,7 +307,7 @@ def _validate_bet_selection(payload: PaperBetCreate) -> None:
                 status_code=400,
                 detail="Un player prop necesita jugador, línea y selección OVER o UNDER.",
             )
-        return
+        return line
     if payload.player_id is not None:
         raise HTTPException(status_code=400, detail=f"El mercado {market} no es de jugador.")
     if market.startswith("OU_"):
@@ -321,7 +327,7 @@ def _validate_bet_selection(payload: PaperBetCreate) -> None:
                 status_code=400,
                 detail=f"La línea {line:g} no coincide con el mercado {market}.",
             )
-        return
+        return market_line
     allowed = MATCH_MARKET_SELECTIONS.get(market)
     if allowed is None:
         raise HTTPException(status_code=400, detail=f"Mercado no soportado: {market}.")
@@ -332,6 +338,7 @@ def _validate_bet_selection(payload: PaperBetCreate) -> None:
         )
     if line is not None:
         raise HTTPException(status_code=400, detail=f"El mercado {market} no lleva línea.")
+    return None
 
 
 @router.post("/paper-bets", response_model=PaperBetOut, status_code=201)
@@ -359,7 +366,7 @@ def create_paper_bet(
     if league is None or home_team is None or away_team is None:
         raise HTTPException(status_code=404, detail="Match relations not found")
 
-    _validate_bet_selection(payload)
+    normalized_line = _validate_bet_selection(payload)
 
     player: Player | None = None
     if payload.player_id is not None:
@@ -384,7 +391,7 @@ def create_paper_bet(
             and vb.player_id == payload.player_id
             and vb.market == payload.market
             and vb.selection == payload.selection
-            and vb.line == payload.line
+            and vb.line == normalized_line
         ):
             value_bet_id = vb.id
 
@@ -406,8 +413,8 @@ def create_paper_bet(
         player_id=payload.player_id,
         market=payload.market,
         selection=payload.selection,
-        line=payload.line,
-        bookmaker=payload.bookmaker,
+        line=normalized_line,
+        bookmaker=payload.bookmaker.strip(),
         odd_taken=payload.odd_taken,
         prob_bot=payload.prob_bot,
         stake_units=stake_units,

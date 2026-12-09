@@ -29,6 +29,7 @@ from backend.schemas import (
 )
 from backend.services.bot_engine import (
     MODEL_HISTORY_MATCHES,
+    UNAVAILABLE_STATUSES,
     compute_player_prop_factors,
     compute_team_strengths,
     expected_minutes_from_records,
@@ -246,6 +247,7 @@ def _build_player_detail(
         availability=player.availability,
         status_note=player.status_note,
         in_squad=player.in_squad,
+        is_priceable=bool(player.in_squad and player.availability not in UNAVAILABLE_STATUSES),
         team_id=team.id,
         team_name=team.name,
         team_short_name=team.short_name,
@@ -329,6 +331,9 @@ def list_players(
                     "team_short_name": t.short_name,
                     "apps": apps,
                     "minutes": minutes,
+                    "is_priceable": bool(
+                        p.in_squad and p.availability not in UNAVAILABLE_STATUSES
+                    ),
                 }
             )
         )
@@ -346,6 +351,8 @@ def compare_players(
     db: Session = Depends(get_db),
 ) -> PlayerCompareOut:
     """Compare two players head-to-head on a discrete prop metric and line."""
+    if not math.isfinite(line):
+        raise HTTPException(status_code=422, detail="line must be finite")
     return PlayerCompareOut(
         player1=_build_player_detail(db, p1, metric=metric, line=line, window=window),
         player2=_build_player_detail(db, p2, metric=metric, line=line, window=window),
@@ -361,4 +368,6 @@ def get_player_detail(
     db: Session = Depends(get_db),
 ) -> PlayerDetailOut:
     """Return player match logs, empirical hit rates, and Negative Binomial / Poisson model."""
+    if not math.isfinite(line):
+        raise HTTPException(status_code=422, detail="line must be finite")
     return _build_player_detail(db, player_id, metric=metric, line=line, window=window)

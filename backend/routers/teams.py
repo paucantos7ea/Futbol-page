@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -56,7 +57,9 @@ def _compute_team_analytics_rows(
             "over25": 0,
             "btts": 0,
             "corners_sum": 0.0,
+            "corners_cnt": 0,
             "yc_sum": 0.0,
+            "yc_cnt": 0,
         }
         for t in teams
     }
@@ -66,10 +69,6 @@ def _compute_team_analytics_rows(
         ag = int(m.away_goals or 0)
         is_over25 = 1 if (hg + ag) > 2 else 0
         is_btts = 1 if (hg > 0 and ag > 0) else 0
-        hc = float(m.home_corners or 0)
-        ac = float(m.away_corners or 0)
-        hyc = float(m.home_yellow_cards or 0)
-        ayc = float(m.away_yellow_cards or 0)
 
         if m.home_team_id in stats:
             s = stats[m.home_team_id]
@@ -78,8 +77,12 @@ def _compute_team_analytics_rows(
             s["ga_home"] += ag
             s["over25"] += is_over25
             s["btts"] += is_btts
-            s["corners_sum"] += hc
-            s["yc_sum"] += hyc
+            if m.home_corners is not None:
+                s["corners_sum"] += float(m.home_corners)
+                s["corners_cnt"] += 1
+            if m.home_yellow_cards is not None:
+                s["yc_sum"] += float(m.home_yellow_cards)
+                s["yc_cnt"] += 1
             if hg > ag:
                 s["wins"] += 1
                 s["points"] += 3
@@ -96,8 +99,12 @@ def _compute_team_analytics_rows(
             s["ga_away"] += hg
             s["over25"] += is_over25
             s["btts"] += is_btts
-            s["corners_sum"] += ac
-            s["yc_sum"] += ayc
+            if m.away_corners is not None:
+                s["corners_sum"] += float(m.away_corners)
+                s["corners_cnt"] += 1
+            if m.away_yellow_cards is not None:
+                s["yc_sum"] += float(m.away_yellow_cards)
+                s["yc_cnt"] += 1
             if ag > hg:
                 s["wins"] += 1
                 s["points"] += 3
@@ -137,8 +144,16 @@ def _compute_team_analytics_rows(
                 smoothed_defense_away=float(t_rating.get("defense_away", lg.avg_home_goals)),
                 over_25_pct=(float(st["over25"]) / played * 100.0) if played > 0 else 0.0,
                 btts_pct=(float(st["btts"]) / played * 100.0) if played > 0 else 0.0,
-                avg_corners=(float(st["corners_sum"]) / played) if played > 0 else 0.0,
-                avg_yellow_cards=(float(st["yc_sum"]) / played) if played > 0 else 0.0,
+                avg_corners=(
+                    float(st["corners_sum"]) / int(st["corners_cnt"])
+                    if int(st["corners_cnt"]) > 0
+                    else None
+                ),
+                avg_yellow_cards=(
+                    float(st["yc_sum"]) / int(st["yc_cnt"])
+                    if int(st["yc_cnt"]) > 0
+                    else None
+                ),
             )
         )
 
@@ -228,13 +243,18 @@ def get_team_detail(
     )
     upcoming_raw = (
         db.query(Match)
-        .filter(involves_team, Match.status.in_(("SCHEDULED", "LIVE")))
+        .filter(
+            involves_team,
+            Match.status.in_(("SCHEDULED", "LIVE")),
+            *in_season(Match.kickoff_utc),
+        )
         .order_by(Match.kickoff_utc.asc())
         .limit(5)
         .all()
     )
     recent_raw = finished_raw + upcoming_raw
 
+    now = datetime.now(timezone.utc)
     all_league_teams = {t.id: t for t in league_teams}
     match_ids = [m.id for m in recent_raw]
     # Oldest first so the latest prediction of each match wins.
@@ -247,7 +267,16 @@ def get_team_detail(
     } if match_ids else {}
     vbs_by_match: dict[int, list[ValueBet]] = defaultdict(list)
     if match_ids:
-        for vb in db.query(ValueBet).filter(ValueBet.match_id.in_(match_ids)).all():
+        for vb in (
+            db.query(ValueBet)
+            .join(Match, ValueBet.match_id == Match.id)
+            .filter(
+                ValueBet.match_id.in_(match_ids),
+                Match.status == "SCHEDULED",
+                Match.kickoff_utc > now,
+            )
+            .all()
+        ):
             vbs_by_match[vb.match_id].append(vb)
 
     def summary(m: Match) -> MatchSummaryOut:

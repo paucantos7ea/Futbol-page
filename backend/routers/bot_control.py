@@ -16,6 +16,8 @@ from backend.schemas import (
     MockDatasetOut,
 )
 from backend.services.bot_engine import (
+    UNAVAILABLE_STATUSES,
+    get_cycle_lock,
     get_db_counts,
     get_last_live_sync,
     get_scheduler_state,
@@ -54,6 +56,7 @@ def _build_status(db: Session) -> BotStatusOut:
         matches_finished=counts["matches_finished"],
         matches_scheduled=counts["matches_scheduled"],
         active_value_bets=counts["active_value_bets"],
+        unavailable_statuses=sorted(UNAVAILABLE_STATUSES),
         quotas=quotas,
     )
 
@@ -84,8 +87,9 @@ def update_bot_settings(
 ) -> BotSettingsOut:
     """Persist settings changes and immediately recalculate models and value bets."""
     updates = payload.model_dump(exclude_unset=True)
-    updated = update_settings_dict(db, updates)
-    recalculate_models_and_value_bets(db)
+    with get_cycle_lock():
+        updated = update_settings_dict(db, updates)
+        recalculate_models_and_value_bets(db)
     return BotSettingsOut(**updated)
 
 

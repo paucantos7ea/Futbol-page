@@ -118,16 +118,26 @@ def list_matches(
     if not rows:
         return []
 
+    now = datetime.now(timezone.utc)
     match_ids = [m.id for m, _, _, _ in rows]
     preds = {
         p.match_id: p
         for p in db.query(ModelPrediction)
         .filter(ModelPrediction.match_id.in_(match_ids))
-        .order_by(ModelPrediction.calculated_at.asc())
+        .order_by(ModelPrediction.calculated_at.asc(), ModelPrediction.id.asc())
         .all()
     }
     vbs_by_match: dict[int, list[ValueBet]] = defaultdict(list)
-    for vb in db.query(ValueBet).filter(ValueBet.match_id.in_(match_ids)).all():
+    for vb in (
+        db.query(ValueBet)
+        .join(Match, ValueBet.match_id == Match.id)
+        .filter(
+            ValueBet.match_id.in_(match_ids),
+            Match.status == "SCHEDULED",
+            Match.kickoff_utc > now,
+        )
+        .all()
+    ):
         vbs_by_match[vb.match_id].append(vb)
 
     return [
@@ -184,7 +194,9 @@ def get_match_detail(
 
     # Prices of the latest capture before kick-off, as the radar reads them (the closing line
     # once the match has started); oldest first so the latest price per key wins below.
+    now = datetime.now(timezone.utc)
     kickoff_utc = _as_utc(match.kickoff_utc)
+    started = match.status != "SCHEDULED" or kickoff_utc <= now
     snapshots = current_snapshots(
         [
             snap
@@ -192,7 +204,7 @@ def get_match_detail(
             .filter(OddsSnapshot.match_id == match.id)
             .order_by(OddsSnapshot.captured_at.asc(), OddsSnapshot.id.asc())
             .all()
-            if _as_utc(snap.captured_at) <= kickoff_utc or match.status == "SCHEDULED"
+            if _as_utc(snap.captured_at) <= kickoff_utc or not started
         ]
     )
 
@@ -312,13 +324,17 @@ def get_match_detail(
         if ref_1x2:
             market_novig_1x2 = ref_1x2
 
-    # Match value bets
+    # Match value bets (only while pre-match)
     vbs_rows = (
-        db.query(ValueBet, Player)
-        .outerjoin(Player, ValueBet.player_id == Player.id)
-        .filter(ValueBet.match_id == match.id)
-        .order_by(ValueBet.ev.desc())
-        .all()
+        (
+            db.query(ValueBet, Player)
+            .outerjoin(Player, ValueBet.player_id == Player.id)
+            .filter(ValueBet.match_id == match.id)
+            .order_by(ValueBet.ev.desc())
+            .all()
+        )
+        if not started
+        else []
     )
     value_bets_out = [
         build_value_bet_out(vb, match, league, home_team, away_team, player)
@@ -327,7 +343,7 @@ def get_match_detail(
 
     # Pre-match player prop projections. For a match already played only data from before its
     # kickoff is used, so the projection is what the bot could have known at the time.
-    cutoff = match.kickoff_utc if match.status != "SCHEDULED" else None
+    cutoff = match.kickoff_utc if started else None
     strengths = compute_team_strengths(
         db, league.id, n0=cfg["bayesian_prior_n0"], before_dt=cutoff
     )
@@ -357,6 +373,7 @@ def get_match_detail(
                     Player.team_id == side_team_id,
                     Player.in_squad.is_(True),
                     Player.availability.notin_(sorted(UNAVAILABLE_STATUSES)),
+                    *in_season(Match.kickoff_utc),
                 )
             else:
                 shots_query = shots_query.filter(

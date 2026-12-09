@@ -74,6 +74,7 @@ class PlayerBasicOut(ORMBaseModel):
     availability: str = "available"
     status_note: str | None = None
     in_squad: bool = True
+    is_priceable: bool = True
     team_name: str | None = None
     team_short_name: str | None = None
     # League matches played this season (rows with minutes > 0) and minutes.
@@ -316,8 +317,8 @@ class TeamAnalyticsOut(ORMBaseModel):
     smoothed_defense_away: float
     over_25_pct: float
     btts_pct: float
-    avg_corners: float
-    avg_yellow_cards: float
+    avg_corners: float | None = None
+    avg_yellow_cards: float | None = None
     # Position in its league table (points, goal difference, goals for).
     rank: int = 0
 
@@ -432,6 +433,7 @@ class PlayerDetailOut(ORMBaseModel):
     availability: str = "available"
     status_note: str | None = None
     in_squad: bool = True
+    is_priceable: bool = True
     team_id: int
     team_name: str
     team_short_name: str = ""
@@ -466,11 +468,11 @@ class PaperBetCreate(BaseModel):
     player_id: int | None = None
     market: str
     selection: str
-    line: float | None = None
-    bookmaker: str
-    odd_taken: float = Field(..., gt=1.0)
-    prob_bot: float = Field(..., gt=0.0, lt=1.0)
-    stake_units: float | None = Field(default=None, gt=0.0)
+    line: float | None = Field(default=None, allow_inf_nan=False)
+    bookmaker: str = Field(..., min_length=1)
+    odd_taken: float = Field(..., gt=1.0, allow_inf_nan=False)
+    prob_bot: float = Field(..., gt=0.0, lt=1.0, allow_inf_nan=False)
+    stake_units: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
 
 
 class PaperBetOut(ORMBaseModel):
@@ -575,15 +577,15 @@ class BotSettingsUpdate(BaseModel):
     The data mode is not editable here: it comes from DATA_MODE in the .env file.
     """
 
-    dixon_coles_rho: float | None = Field(default=None, ge=-0.5, le=0.5)
-    bayesian_prior_n0: float | None = Field(default=None, ge=0.0, le=50.0)
-    kelly_fraction: float | None = Field(default=None, gt=0.0, le=1.0)
-    max_stake_pct: float | None = Field(default=None, gt=0.0, le=1.0)
-    min_ev_threshold: float | None = Field(default=None, ge=-1.0, le=5.0)
-    max_ev_cap: float | None = Field(default=None, gt=0.0, le=5.0)
-    model_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    dixon_coles_rho: float | None = Field(default=None, ge=-0.5, le=0.5, allow_inf_nan=False)
+    bayesian_prior_n0: float | None = Field(default=None, ge=0.0, le=50.0, allow_inf_nan=False)
+    kelly_fraction: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
+    max_stake_pct: float | None = Field(default=None, gt=0.0, le=1.0, allow_inf_nan=False)
+    min_ev_threshold: float | None = Field(default=None, ge=-1.0, le=5.0, allow_inf_nan=False)
+    max_ev_cap: float | None = Field(default=None, gt=0.0, le=5.0, allow_inf_nan=False)
+    model_weight: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     require_market_edge: bool | None = None
-    virtual_bankroll_initial: float | None = Field(default=None, gt=0.0)
+    virtual_bankroll_initial: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     auto_paper_bet_enabled: bool | None = None
 
 
@@ -672,4 +674,5 @@ class BotStatusOut(BaseModel):
     matches_finished: int
     matches_scheduled: int
     active_value_bets: int
+    unavailable_statuses: list[str] = Field(default_factory=lambda: ["injured", "suspended"])
     quotas: list[ApiQuotaOut]

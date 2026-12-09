@@ -823,3 +823,102 @@ def test_backfill_1x2_brier_beats_uniform_baseline(demo: tuple[TestClient, sessi
     assert brier < 2.0 / 3.0
     radar = client.get("/api/value-bets").json()["items"]
     assert 10 <= len(radar) <= 120
+
+
+def test_non_finite_floats_rejected_with_422_and_not_500(demo: tuple[TestClient, sessionmaker]) -> None:
+    client, _ = demo
+    scheduled = client.get("/api/matches", params={"status": "SCHEDULED"}).json()[0]
+    player = client.get("/api/players", params={"position": "FWD"}).json()[0]
+
+    # Infinity / NaN raw JSON payloads must fail validation (422), never 500.
+    raw_bet = (
+        f'{{"match_id": {scheduled["id"]}, "market": "1X2", "selection": "HOME", '
+        f'"bookmaker": "Pinnacle", "odd_taken": Infinity, "prob_bot": 0.52, "stake_units": 1.0}}'
+    )
+    r_bet = client.post("/api/paper-bets", content=raw_bet, headers={"Content-Type": "application/json"})
+    assert r_bet.status_code == 422
+
+    r_set = client.put(
+        "/api/bot/settings",
+        content='{"virtual_bankroll_initial": Infinity}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_set.status_code == 422
+
+    r_player = client.get(f"/api/players/{player['id']}", params={"metric": "shots", "line": "inf"})
+    assert r_player.status_code == 422
+
+
+def test_is_priceable_and_unavailable_statuses_exposed(demo: tuple[TestClient, sessionmaker]) -> None:
+    client, _ = demo
+    status = client.get("/api/bot/status").json()
+    assert set(status["unavailable_statuses"]) == {"injured", "suspended"}
+
+    rodrygo = client.get("/api/players", params={"search": "Rodrygo"}).json()[0]
+    assert rodrygo["is_priceable"] is False
+    rod_detail = client.get(f"/api/players/{rodrygo['id']}").json()
+    assert rod_detail["is_priceable"] is False
+
+    active = next(p for p in client.get("/api/players").json() if p["availability"] == "available" and p["in_squad"])
+    assert active["is_priceable"] is True
+
+
+def test_started_match_value_bets_hidden_across_matches_and_bookmakers(
+    demo: tuple[TestClient, sessionmaker],
+) -> None:
+    client, session_factory = demo
+    picks = client.get("/api/value-bets").json()["items"]
+    assert picks
+    match_id = picks[0]["match_id"]
+
+    with session_factory() as db:
+        match = db.query(Match).filter(Match.id == match_id).one()
+        orig_kickoff = match.kickoff_utc
+        match.kickoff_utc = datetime.now(timezone.utc) - timedelta(minutes=5)
+        db.commit()
+    try:
+        detail = client.get(f"/api/matches/{match_id}").json()
+        assert detail["value_bets"] == []
+        summary = next(m for m in client.get("/api/matches").json() if m["id"] == match_id)
+        assert summary["value_bets_count"] == 0
+        # No pick from that match can keep a bookmaker alive if it was the only match for that bookie.
+        radar = client.get("/api/value-bets").json()
+        assert set(radar["bookmakers"]) == {vb["bookmaker"] for vb in radar["items"]}
+    finally:
+        with session_factory() as db:
+            match = db.query(Match).filter(Match.id == match_id).one()
+            match.kickoff_utc = orig_kickoff
+            db.commit()
+
+
+def test_team_analytics_returns_none_when_boxscore_stats_are_missing(
+    demo: tuple[TestClient, sessionmaker],
+) -> None:
+    client, session_factory = demo
+    team = client.get("/api/teams").json()[0]
+    with session_factory() as db:
+        rows = (
+            db.query(Match)
+            .filter(
+                Match.status == "FINISHED",
+                (Match.home_team_id == team["id"]) | (Match.away_team_id == team["id"]),
+            )
+            .all()
+        )
+        saved = [(m.id, m.home_corners, m.away_corners, m.home_yellow_cards, m.away_yellow_cards) for m in rows]
+        for m in rows:
+            m.home_corners = None
+            m.away_corners = None
+            m.home_yellow_cards = None
+            m.away_yellow_cards = None
+        db.commit()
+    try:
+        detail = client.get(f"/api/teams/{team['id']}").json()
+        assert detail["avg_corners"] is None
+        assert detail["avg_yellow_cards"] is None
+    finally:
+        with session_factory() as db:
+            by_id = {mid: vals for mid, *vals in saved}
+            for m in db.query(Match).filter(Match.id.in_(list(by_id))).all():
+                m.home_corners, m.away_corners, m.home_yellow_cards, m.away_yellow_cards = by_id[m.id]
+            db.commit()
