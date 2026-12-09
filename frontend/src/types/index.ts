@@ -22,14 +22,28 @@ export interface TeamBasicOut {
   elo_rating: number;
 }
 
+export type PlayerAvailability = "available" | "injured" | "doubtful" | "suspended";
+
 export interface PlayerBasicOut {
   id: number;
   external_id: string | null;
   team_id: number;
   name: string;
   position: string;
+  /** 0 = unknown */
   age: number;
   photo_url: string | null;
+  jersey: number | null;
+  nationality: string | null;
+  birth_date: string | null;
+  availability: PlayerAvailability | string;
+  status_note: string | null;
+  in_squad: boolean;
+  team_name: string | null;
+  team_short_name: string | null;
+  /** League matches played this season (minutes > 0) and minutes. */
+  apps: number;
+  minutes: number;
 }
 
 export interface ValueBetOut {
@@ -66,6 +80,7 @@ export interface ValueBetListResponse {
   avg_ev: number;
   max_edge: number;
   last_run_at: string | null;
+  bookmakers: string[];
 }
 
 export interface ModelPredictionOut {
@@ -133,11 +148,32 @@ export interface MatchPlayerPropProjection {
   mean_adj: number;
   variance_adj: number;
   prob_over: number;
-  fair_odd_over: number;
+  fair_odd_over: number | null;
   prob_under: number;
-  fair_odd_under: number;
+  fair_odd_under: number | null;
   best_bookmaker: string | null;
   best_odd: number | null;
+  /** EV of the best OVER price using Prob. Bot (same blend as the radar). */
+  ev: number | null;
+  prob_bot_over: number | null;
+  prob_source: "model" | "blend" | string;
+  availability: PlayerAvailability | string;
+  status_note: string | null;
+  expected_minutes: number | null;
+  model_matches: number;
+}
+
+/** A match-market selection priced like the radar (model, market reference, Prob. Bot). */
+export interface MatchMarketCardOut {
+  market: string;
+  selection: string;
+  line: number | null;
+  prob_model: number;
+  fair_odd_model: number | null;
+  fair_prob_market: number | null;
+  prob_bot: number;
+  best_odd: number | null;
+  best_bookmaker: string | null;
   ev: number | null;
 }
 
@@ -166,6 +202,7 @@ export interface MatchDetailOut {
   prediction: ModelPredictionOut | null;
   market_novig_1x2: Record<string, number> | null;
   derived_markets: Record<string, unknown>;
+  market_cards: MatchMarketCardOut[];
   odds_comparison: BookmakerOddsComparison[];
   value_bets: ValueBetOut[];
   player_props: MatchPlayerPropProjection[];
@@ -196,19 +233,27 @@ export interface TeamAnalyticsOut {
   btts_pct: number;
   avg_corners: number;
   avg_yellow_cards: number;
+  /** Position in its league table. */
+  rank: number;
 }
 
 export interface TeamDetailOut extends TeamAnalyticsOut {
+  /** Finished matches, most recent first. */
   recent_matches: MatchSummaryOut[];
+  /** Fixtures not played yet, soonest first. */
+  upcoming_matches: MatchSummaryOut[];
 }
 
 export interface PlayerPropMatchLog {
   match_id: number;
   kickoff_utc: string;
   opponent_name: string;
+  opponent_short_name: string;
   is_home: boolean;
   minutes_played: number;
   value: number;
+  team_goals: number | null;
+  opponent_goals: number | null;
 }
 
 export interface HitRateBucketOut {
@@ -240,10 +285,34 @@ export interface PlayerModelOut {
   variance_adj: number;
   distribution_used: string;
   prob_over: number;
-  fair_odd_over: number;
+  /** null when the probability is 0 (no fair price). */
+  fair_odd_over: number | null;
   prob_under: number;
-  fair_odd_under: number;
+  fair_odd_under: number | null;
   hit_rates: PlayerHitRatesOut;
+  /** Matches the projection uses (the last 20 played, like the radar). */
+  model_matches: number;
+  expected_minutes: number | null;
+}
+
+export interface PlayerSeasonTotalsOut {
+  apps: number;
+  minutes: number;
+  goals: number;
+  assists: number;
+  shots: number;
+  shots_on_target: number;
+  yellow_cards: number;
+  red_cards: number;
+  team_matches: number;
+}
+
+export interface PlayerNextMatchOut {
+  match_id: number;
+  kickoff_utc: string;
+  opponent_name: string;
+  opponent_short_name: string;
+  is_home: boolean;
 }
 
 export interface PlayerDetailOut {
@@ -252,8 +321,14 @@ export interface PlayerDetailOut {
   position: string;
   age: number;
   photo_url: string | null;
+  jersey: number | null;
+  nationality: string | null;
+  availability: PlayerAvailability | string;
+  status_note: string | null;
+  in_squad: boolean;
   team_id: number;
   team_name: string;
+  team_short_name: string;
   league_id: number;
   league_name: string;
   metric: string;
@@ -261,6 +336,8 @@ export interface PlayerDetailOut {
   window: number;
   match_logs: PlayerPropMatchLog[];
   model: PlayerModelOut;
+  season: PlayerSeasonTotalsOut;
+  next_match: PlayerNextMatchOut | null;
 }
 
 export interface PlayerCompareOut {
@@ -295,6 +372,7 @@ export interface PaperBetOut {
   bookmaker: string;
   odd_taken: number;
   closing_odd: number | null;
+  /** Closing line value in percent: (odd_taken / closing_odd − 1) × 100. */
   clv: number | null;
   prob_bot: number;
   stake_units: number;
@@ -393,6 +471,7 @@ export interface LiveStatsSyncOut {
   match_details_fetched: number;
   player_stats_rows: number;
   pending_match_details: number;
+  rosters_synced: number;
   requests: number;
   errors: string[];
   notes: string[];
@@ -418,8 +497,19 @@ export interface LiveSyncOut {
   odds: LiveOddsSyncOut;
 }
 
+export interface MockDatasetOut {
+  version: string;
+  season: string;
+  squads_as_of: string;
+  source: string;
+  seeded_at: string | null;
+  /** Copy of data that was not the demo's, saved before the demo was rebuilt. */
+  backup_path: string | null;
+}
+
 export interface BotStatusOut {
   data_mode: string;
+  mock_dataset: MockDatasetOut | null;
   stats_provider: string;
   season: string;
   odds_api_key_configured: boolean;

@@ -1,10 +1,24 @@
 """Pydantic v2 request and response schemas for the Football Quant API."""
 
 import json
-from datetime import datetime
-from typing import Any, Literal
+from datetime import date, datetime, timezone
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Every timestamp in this app is UTC, but SQLite hands them back without a timezone.
+
+    Without the offset the browser reads "2026-12-11T13:00:00" as local time and shows
+    kick-offs one hour early in Spain (two in summer), so it is attached here.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
 
 
 class ORMBaseModel(BaseModel):
@@ -29,7 +43,7 @@ class LeagueOut(ORMBaseModel):
     avg_home_goals: float
     avg_away_goals: float
     dixon_coles_rho: float
-    updated_at: datetime
+    updated_at: UtcDatetime
 
 
 class TeamBasicOut(ORMBaseModel):
@@ -54,6 +68,17 @@ class PlayerBasicOut(ORMBaseModel):
     position: str
     age: int
     photo_url: str | None = None
+    jersey: int | None = None
+    nationality: str | None = None
+    birth_date: date | None = None
+    availability: str = "available"
+    status_note: str | None = None
+    in_squad: bool = True
+    team_name: str | None = None
+    team_short_name: str | None = None
+    # League matches played this season (rows with minutes > 0) and minutes.
+    apps: int = 0
+    minutes: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +95,7 @@ class ValueBetOut(ORMBaseModel):
     league_name: str
     home_team_name: str
     away_team_name: str
-    kickoff_utc: datetime
+    kickoff_utc: UtcDatetime
     player_id: int | None = None
     player_name: str | None = None
     is_player_prop: bool
@@ -88,7 +113,7 @@ class ValueBetOut(ORMBaseModel):
     kelly_full: float
     suggested_virtual_stake: float
     confidence_score: float
-    created_at: datetime
+    created_at: UtcDatetime
 
 
 class ValueBetListResponse(BaseModel):
@@ -98,7 +123,9 @@ class ValueBetListResponse(BaseModel):
     total: int
     avg_ev: float
     max_edge: float
-    last_run_at: datetime | None = None
+    last_run_at: UtcDatetime | None = None
+    # Every bookmaker with a current pick (unfiltered), for the radar's bookmaker filter.
+    bookmakers: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +153,7 @@ class ModelPredictionOut(ORMBaseModel):
     prob_btts_no: float
     score_matrix_json: str
     score_matrix: list[list[float]] | None = None
-    calculated_at: datetime
+    calculated_at: UtcDatetime
 
     @model_validator(mode="after")
     def _populate_score_matrix(self) -> "ModelPredictionOut":
@@ -148,7 +175,7 @@ class MatchSummaryOut(ORMBaseModel):
     league_id: int
     league_name: str
     matchday: int
-    kickoff_utc: datetime
+    kickoff_utc: UtcDatetime
     status: str
     home_team: TeamBasicOut
     away_team: TeamBasicOut
@@ -191,11 +218,38 @@ class MatchPlayerPropProjection(BaseModel):
     mean_adj: float
     variance_adj: float
     prob_over: float
-    fair_odd_over: float
+    fair_odd_over: float | None = None
     prob_under: float
-    fair_odd_under: float
+    fair_odd_under: float | None = None
     best_bookmaker: str | None = None
     best_odd: float | None = None
+    # EV of the best OVER price with Prob. Bot (model blended with the no-vig market, like
+    # the radar); prob_source says whether a market reference existed ("blend") or not.
+    ev: float | None = None
+    prob_bot_over: float | None = None
+    prob_source: str = "model"
+    availability: str = "available"
+    status_note: str | None = None
+    expected_minutes: float | None = None
+    model_matches: int = 0
+
+
+class MatchMarketCardOut(BaseModel):
+    """One match-market selection priced exactly like the radar.
+
+    ``prob_bot`` blends the model with the market reference (Pinnacle's no-vig line, else the
+    consensus) using ``model_weight``; ``ev`` is ``prob_bot`` times the best price minus 1.
+    """
+
+    market: str
+    selection: str
+    line: float | None = None
+    prob_model: float
+    fair_odd_model: float | None = None
+    fair_prob_market: float | None = None
+    prob_bot: float
+    best_odd: float | None = None
+    best_bookmaker: str | None = None
     ev: float | None = None
 
 
@@ -206,7 +260,7 @@ class MatchDetailOut(ORMBaseModel):
     external_id: str | None = None
     league_id: int
     matchday: int
-    kickoff_utc: datetime
+    kickoff_utc: UtcDatetime
     status: str
     home_goals: int | None = None
     away_goals: int | None = None
@@ -226,6 +280,7 @@ class MatchDetailOut(ORMBaseModel):
     prediction: ModelPredictionOut | None = None
     market_novig_1x2: dict[str, float] | None = None
     derived_markets: dict[str, Any] = Field(default_factory=dict)
+    market_cards: list[MatchMarketCardOut] = Field(default_factory=list)
     odds_comparison: list[BookmakerOddsComparison] = Field(default_factory=list)
     value_bets: list[ValueBetOut] = Field(default_factory=list)
     player_props: list[MatchPlayerPropProjection] = Field(default_factory=list)
@@ -263,12 +318,17 @@ class TeamAnalyticsOut(ORMBaseModel):
     btts_pct: float
     avg_corners: float
     avg_yellow_cards: float
+    # Position in its league table (points, goal difference, goals for).
+    rank: int = 0
 
 
 class TeamDetailOut(TeamAnalyticsOut):
-    """Detailed team analytics with recent fixtures."""
+    """Detailed team analytics with its last results and next fixtures."""
 
+    # Finished matches, most recent first.
     recent_matches: list[MatchSummaryOut] = Field(default_factory=list)
+    # Fixtures not played yet, soonest first.
+    upcoming_matches: list[MatchSummaryOut] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -280,11 +340,14 @@ class PlayerPropMatchLog(BaseModel):
     """Single historical match log entry for a player prop metric."""
 
     match_id: int
-    kickoff_utc: datetime
+    kickoff_utc: UtcDatetime
     opponent_name: str
+    opponent_short_name: str = ""
     is_home: bool
     minutes_played: int
     value: int
+    team_goals: int | None = None
+    opponent_goals: int | None = None
 
 
 class HitRateBucketOut(BaseModel):
@@ -322,10 +385,38 @@ class PlayerModelOut(BaseModel):
     variance_adj: float
     distribution_used: str
     prob_over: float
-    fair_odd_over: float
+    # None when the probability is 0 (no fair price exists).
+    fair_odd_over: float | None = None
     prob_under: float
-    fair_odd_under: float
+    fair_odd_under: float | None = None
     hit_rates: PlayerHitRatesOut
+    # Matches the projection uses (the bot and the match page use the same 20).
+    model_matches: int = 0
+    expected_minutes: float | None = None
+
+
+class PlayerSeasonTotalsOut(BaseModel):
+    """League totals of the season loaded in the database."""
+
+    apps: int = 0
+    minutes: int = 0
+    goals: int = 0
+    assists: int = 0
+    shots: int = 0
+    shots_on_target: int = 0
+    yellow_cards: int = 0
+    red_cards: int = 0
+    team_matches: int = 0
+
+
+class PlayerNextMatchOut(BaseModel):
+    """Fixture the projection is computed for."""
+
+    match_id: int
+    kickoff_utc: UtcDatetime
+    opponent_name: str
+    opponent_short_name: str
+    is_home: bool
 
 
 class PlayerDetailOut(ORMBaseModel):
@@ -336,8 +427,14 @@ class PlayerDetailOut(ORMBaseModel):
     position: str
     age: int
     photo_url: str | None = None
+    jersey: int | None = None
+    nationality: str | None = None
+    availability: str = "available"
+    status_note: str | None = None
+    in_squad: bool = True
     team_id: int
     team_name: str
+    team_short_name: str = ""
     league_id: int
     league_name: str
     metric: str
@@ -345,6 +442,8 @@ class PlayerDetailOut(ORMBaseModel):
     window: int
     match_logs: list[PlayerPropMatchLog]
     model: PlayerModelOut
+    season: PlayerSeasonTotalsOut = Field(default_factory=PlayerSeasonTotalsOut)
+    next_match: PlayerNextMatchOut | None = None
 
 
 class PlayerCompareOut(BaseModel):
@@ -396,15 +495,15 @@ class PaperBetOut(ORMBaseModel):
     status: str
     profit_units: float
     is_auto_bot: bool
-    placed_at: datetime
-    settled_at: datetime | None = None
+    placed_at: UtcDatetime
+    settled_at: UtcDatetime | None = None
 
 
 class EquityPointOut(BaseModel):
     """Single point on the simulated paper-betting equity curve."""
 
     index: int
-    timestamp: datetime
+    timestamp: UtcDatetime
     bet_id: int
     match_label: str
     profit_units: float
@@ -510,6 +609,8 @@ class LiveStatsSyncOut(BaseModel):
     match_details_fetched: int = 0
     player_stats_rows: int = 0
     pending_match_details: int = 0
+    # Club rosters refreshed in this run (shirt numbers, ages, injuries, transfers; ESPN only).
+    rosters_synced: int = 0
     requests: int = 0
     errors: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
@@ -532,17 +633,30 @@ class LiveOddsSyncOut(BaseModel):
 class LiveSyncOut(BaseModel):
     """Last live ingestion run (fixtures/stats + odds)."""
 
-    started_at: datetime
-    finished_at: datetime
+    started_at: UtcDatetime
+    finished_at: UtcDatetime
     season: str
     stats: LiveStatsSyncOut
     odds: LiveOddsSyncOut
+
+
+class MockDatasetOut(BaseModel):
+    """What the demo (mock) dataset is made of, shown in the app banner."""
+
+    version: str
+    season: str
+    squads_as_of: str
+    source: str
+    seeded_at: UtcDatetime | None = None
+    # Copy of non-demo data (e.g. live data from an older version) saved before a rebuild.
+    backup_path: str | None = None
 
 
 class BotStatusOut(BaseModel):
     """Overall system health, scheduler status, DB counts, and API quotas."""
 
     data_mode: str
+    mock_dataset: MockDatasetOut | None = None
     stats_provider: str = "espn"
     season: str = ""
     odds_api_key_configured: bool = False
@@ -550,8 +664,8 @@ class BotStatusOut(BaseModel):
     live_sync: LiveSyncOut | None = None
     scheduler_running: bool
     scan_interval_minutes: int
-    last_run_at: datetime | None = None
-    next_run_at: datetime | None = None
+    last_run_at: UtcDatetime | None = None
+    next_run_at: UtcDatetime | None = None
     leagues_count: int
     teams_count: int
     players_count: int

@@ -174,11 +174,19 @@ def test_teams_list_and_detail(api_client: tuple[TestClient, sessionmaker]) -> N
     assert all(t["played"] == 15 for t in laliga_teams)
     assert laliga_teams[0]["points"] >= laliga_teams[-1]["points"]
 
+    # Table positions follow points, goal difference and goals scored, per league.
+    assert [t["rank"] for t in laliga_teams] == list(range(1, 21))
+
     detail_res = client.get(f"/api/teams/{teams[0]['id']}")
     assert detail_res.status_code == 200
     detail = detail_res.json()
     assert detail["id"] == teams[0]["id"]
+    assert detail["rank"] == 1
+    # Last results and next fixtures are separate lists.
     assert len(detail["recent_matches"]) == 10
+    assert all(m["status"] == "FINISHED" for m in detail["recent_matches"])
+    assert len(detail["upcoming_matches"]) == 2
+    assert all(m["status"] == "SCHEDULED" for m in detail["upcoming_matches"])
 
 
 def test_players_list_compare_and_detail(api_client: tuple[TestClient, sessionmaker]) -> None:
@@ -186,13 +194,18 @@ def test_players_list_compare_and_detail(api_client: tuple[TestClient, sessionma
     res = client.get("/api/players")
     assert res.status_code == 200
     players = res.json()
-    assert len(players) == 560
+    # Real 2026/27 squads of the 40 clubs (ESPN snapshot bundled with the demo).
+    assert len(players) == 1264
+    assert all(p["team_name"] and p["team_short_name"] for p in players)
 
     fwds = client.get("/api/players", params={"position": "FWD"}).json()
-    assert len(fwds) == 160
+    assert len(fwds) == 330
+    # Regular forwards with at least 12 league appearances in the demo season.
+    regulars = [f for f in fwds if f["apps"] >= 12]
+    assert len(regulars) >= 20
 
-    p1_id = fwds[0]["id"]
-    p2_id = fwds[1]["id"]
+    p1_id = regulars[0]["id"]
+    p2_id = regulars[1]["id"]
 
     # Static /compare route must resolve cleanly before /{player_id}
     comp_res = client.get(
@@ -216,10 +229,17 @@ def test_players_list_compare_and_detail(api_client: tuple[TestClient, sessionma
     assert 0.0 <= detail["model"]["prob_over"] <= 1.0
     assert detail["model"]["hit_rates"]["l10_all"]["total"] == 10
 
+    assert detail["model"]["model_matches"] == min(20, detail["season"]["apps"])
+    assert detail["model"]["expected_minutes"] is not None
+    assert detail["season"]["apps"] == regulars[0]["apps"]
+    assert detail["season"]["minutes"] == regulars[0]["minutes"]
+    assert detail["next_match"] is not None
+    assert all(log["minutes_played"] > 0 for log in detail["match_logs"])
+
     # Verify at least one attacker triggers Negative Binomial overdispersion
     dists = {
         client.get(f"/api/players/{f['id']}", params={"metric": "shots", "line": 1.5}).json()["model"]["distribution_used"]
-        for f in fwds[:10]
+        for f in regulars[:10]
     }
     assert "negative_binomial" in dists
 
@@ -275,7 +295,9 @@ def test_bot_control_settings_and_run_now(api_client: tuple[TestClient, sessionm
     assert status["data_mode"] == "mock"
     assert status["leagues_count"] == 2
     assert status["teams_count"] == 40
-    assert status["players_count"] == 560
+    assert status["players_count"] == 1264
+    assert status["mock_dataset"] is not None
+    assert status["mock_dataset"]["season"] == "2026/2027"
     assert status["matches_finished"] == 300
     assert status["matches_scheduled"] == 40
     assert status["active_value_bets"] > 0

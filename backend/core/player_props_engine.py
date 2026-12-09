@@ -74,8 +74,14 @@ def predict_player_prop(
     min_minutes: int = 45,
     expected_minutes: float | None = None,
     prior_n0: float = 5.0,
+    min_fallback_minutes: float = 10.0,
 ) -> dict[str, Any]:
-    """Predict discrete count probabilities for a football player prop market."""
+    """Predict discrete count probabilities for a football player prop market.
+
+    Records with at least ``min_minutes`` are scaled to ``expected_minutes`` (when given).
+    Without any, shorter appearances are rescaled per minute, ignoring cameos under
+    ``min_fallback_minutes`` (one shot in 3 minutes is not a 25-shot-per-90 player).
+    """
     if not stat_key:
         raise ValueError("stat_key must be a non-empty string")
     if len(lines) == 0:
@@ -85,6 +91,7 @@ def predict_player_prop(
     ven_f = _check_finite(venue_factor, "venue_factor")
     n0_f = _check_finite(prior_n0, "prior_n0")
     min_mins = _check_finite(min_minutes, "min_minutes")
+    min_fb_mins = _check_finite(min_fallback_minutes, "min_fallback_minutes")
 
     if opp_f <= 0.0:
         raise ValueError(f"opponent_factor must be > 0.0, got {opp_f}")
@@ -94,6 +101,8 @@ def predict_player_prop(
         raise ValueError(f"prior_n0 must be >= 0.0, got {n0_f}")
     if min_mins < 0.0:
         raise ValueError(f"min_minutes must be >= 0, got {min_mins}")
+    if min_fb_mins < 0.0:
+        raise ValueError(f"min_fallback_minutes must be >= 0, got {min_fb_mins}")
 
     exp_mins: float | None = None
     if expected_minutes is not None:
@@ -120,7 +129,7 @@ def predict_player_prop(
         val, mins = _extract_stat_and_minutes(rec, stat_key, idx)
         if mins >= min_mins:
             qualifying.append((val, mins))
-        if mins > 0.0:
+        if mins > 0.0 and mins >= min_fb_mins:
             positive_mins.append((val, mins))
 
     if qualifying:

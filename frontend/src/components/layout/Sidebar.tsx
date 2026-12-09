@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { fetchBotStatus } from "../../api/client";
+import { formatStatsProvider } from "../../utils/format";
 
 interface NavItem {
   to: string;
@@ -34,14 +35,27 @@ const NAV_ITEMS: NavItem[] = [
 export function Sidebar() {
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const { data: botStatus } = useQuery({
+  const { data: botStatus, isError: statusFailed } = useQuery({
     queryKey: ["bot-status"],
     queryFn: fetchBotStatus,
     refetchInterval: 30_000,
     staleTime: 15_000,
   });
 
+  // The mode comes from the backend's .env: until it answers, say nothing rather than guess.
   const isLive = botStatus?.data_mode === "live";
+  const modeLabel = !botStatus
+    ? statusFailed
+      ? "SIN CONEXIÓN"
+      : "CONECTANDO…"
+    : isLive
+      ? `LIVE · ${formatStatsProvider(botStatus.stats_provider).toUpperCase()}`
+      : "DEMO · SIMULADO";
+  const modeTone = !botStatus
+    ? "bg-slate-800/60 border-slate-700 text-slate-400"
+    : isLive
+      ? "bg-amber-500/10 border-amber-500/30 text-amber-400"
+      : "bg-cyan-500/10 border-cyan-500/30 text-cyan-400";
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-slate-950 border-r border-slate-800/90">
@@ -73,19 +87,21 @@ export function Sidebar() {
       {/* Mode & Scheduler Status Pill */}
       <div className="px-4 py-3 border-b border-slate-800/60">
         <div
-          className={`flex items-center justify-between rounded-lg px-3 py-2 border text-xs font-mono ${
-            isLive
-              ? "bg-amber-500/10 border-amber-500/30 text-amber-400"
-              : "bg-cyan-500/10 border-cyan-500/30 text-cyan-400"
-          }`}
+          className={`flex items-center justify-between rounded-lg px-3 py-2 border text-xs font-mono ${modeTone}`}
         >
           <span className="flex items-center gap-2 font-semibold">
             <span
               className={`h-2 w-2 rounded-full ${
-                isLive ? "bg-amber-400 animate-pulse" : "bg-emerald-400"
+                !botStatus
+                  ? statusFailed
+                    ? "bg-rose-400"
+                    : "bg-slate-500 animate-pulse"
+                  : isLive
+                    ? "bg-amber-400 animate-pulse"
+                    : "bg-emerald-400"
               }`}
             />
-            {isLive ? "LIVE API" : "MOCK LOCAL"}
+            {modeLabel}
           </span>
           <span className="text-[11px] text-slate-400 tabular-nums">
             {botStatus ? `${botStatus.active_value_bets} EV+` : "Local $0"}
@@ -159,13 +175,9 @@ export function Sidebar() {
           </span>
         </div>
         <span
-          className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono font-semibold border ${
-            isLive
-              ? "bg-amber-500/10 border-amber-500/30 text-amber-400"
-              : "bg-cyan-500/10 border-cyan-500/30 text-cyan-400"
-          }`}
+          className={`rounded-full px-2.5 py-0.5 text-[11px] font-mono font-semibold border ${modeTone}`}
         >
-          {isLive ? "LIVE API" : "MOCK LOCAL"}
+          {modeLabel}
         </span>
       </div>
 

@@ -115,29 +115,91 @@ def match_event_to_match(event: dict[str, Any], candidates: list[Match]) -> Matc
     return best[2] if best is not None else None
 
 
+# Generational suffixes that bookmakers add or drop ("Vinicius Jr." vs "Vinícius Júnior").
+_NAME_SUFFIXES = frozenset({"jr", "junior", "sr", "senior", "ii", "iii", "iv"})
+
+
+def _player_tokens(name: str) -> list[str]:
+    tokens = [t for t in normalize_name(name).split() if t not in _NAME_SUFFIXES]
+    return tokens or normalize_name(name).split()
+
+
+_Candidates = list[tuple[Player, list[str]]]
+
+
+def _exact_name(target: list[str], candidates: _Candidates) -> list[Player]:
+    return [p for p, toks in candidates if toks == target]
+
+
+def _contained_name(target: list[str], candidates: _Candidates) -> list[Player]:
+    """Extra middle names or second surnames on one side ("Fermin Lopez Marin" / "Fermín López")."""
+    if len(target) < 2:
+        return []
+    target_set = set(target)
+    return [
+        p
+        for p, toks in candidates
+        if len(toks) >= 2 and (set(toks) <= target_set or target_set <= set(toks))
+    ]
+
+
+def _initial_and_surname(target: list[str], candidates: _Candidates) -> list[Player]:
+    """Same surname and first initial ("Dani Carvajal" / "Daniel Carvajal"), never surname alone."""
+    if len(target) < 2:
+        return []
+    return [
+        p
+        for p, toks in candidates
+        if len(toks) >= 2 and toks[-1] == target[-1] and toks[0][:1] == target[0][:1]
+    ]
+
+
+def _one_word_name(target: list[str], candidates: _Candidates) -> list[Player]:
+    """The bookmaker gives one word ("Mbappe"): any squad name containing it."""
+    if len(target) != 1:
+        return []
+    return [p for p, toks in candidates if target[0] in toks]
+
+
+def _single_name_player(target: list[str], candidates: _Candidates) -> list[Player]:
+    """Single-name players ("Pedri", "Rodrygo") listed with a full name by the bookmaker."""
+    if len(target) < 2:
+        return []
+    target_set = set(target)
+    return [p for p, toks in candidates if len(toks) == 1 and toks[0] in target_set]
+
+
+_NAME_RULES = (
+    _exact_name,
+    _contained_name,
+    _initial_and_surname,
+    _one_word_name,
+    _single_name_player,
+)
+
+
 def match_player_by_name(name: str, players: list[Player]) -> Player | None:
-    """Match a bookmaker player name to our squad: full name, then initial + surname, then surname."""
-    target = normalize_name(name)
+    """Match a bookmaker player name to the two squads of a fixture.
+
+    Rules from strictest to loosest: exact name, names containing each other, first initial +
+    surname, a one-word name, and single-name players. Each rule is tried on the current squads
+    and then on every player (one who left the club is only found by a strict rule before a
+    loose rule can pick a team-mate). Accents, letters such as "ø" and suffixes such as "Jr."
+    are ignored; a surname alone never decides, and an ambiguous name matches nobody.
+    """
+    target = _player_tokens(name)
     if not target:
         return None
-    exact = [p for p in players if normalize_name(p.name) == target]
-    if len(exact) == 1:
-        return exact[0]
-    tokens = target.split()
-    last = tokens[-1]
-    first_initial = tokens[0][0] if len(tokens) > 1 else ""
-    same_last = [p for p in players if normalize_name(p.name).split()[-1:] == [last]]
-    if first_initial:
-        initial_match = [
-            p for p in same_last if normalize_name(p.name).split()[0][:1] == first_initial
-        ]
-        if len(initial_match) == 1:
-            return initial_match[0]
-    if len(same_last) == 1:
-        return same_last[0]
-    # Single-name players (e.g. "Pedri", "Rodri") listed with a full name by the bookmaker.
-    single = [p for p in players if len(normalize_name(p.name).split()) == 1 and normalize_name(p.name) in tokens]
-    return single[0] if len(single) == 1 else None
+    current = [(p, _player_tokens(p.name)) for p in players if p.in_squad is not False]
+    everyone = [(p, _player_tokens(p.name)) for p in players]
+    for rule in _NAME_RULES:
+        for pool in (current, everyone):
+            found = rule(target, [(p, toks) for p, toks in pool if toks])
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                return None  # two players fit: never guess
+    return None
 
 
 class OddsApiClient(BaseFootballClient):

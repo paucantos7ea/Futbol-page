@@ -18,6 +18,9 @@ from backend.core.math_engine import (
     bayesian_shrinkage,
     blend_with_market,
     dixon_coles_rho_bounds,
+    elo_expected_score,
+    elo_goal_multiplier,
+    elo_update,
     evaluate_value,
     expected_goals_lambdas,
     football_poisson_model,
@@ -342,3 +345,56 @@ class TestBacktestingMetrics:
             compute_avg_clv([1.0], [2.0])
         with pytest.raises(ValueError):
             compute_max_drawdown([100.0, float("nan")])
+
+
+class TestElo:
+    def test_expected_scores_are_complementary(self) -> None:
+        for r1, r2, adv in [(1500.0, 1500.0, 0.0), (1620.0, 1480.0, 65.0), (1400.0, 1700.0, 65.0)]:
+            e_home = elo_expected_score(r1, r2, adv)
+            e_away = elo_expected_score(r2, r1, -adv)
+            assert abs(e_home + e_away - 1.0) < TOL
+        assert abs(elo_expected_score(1500.0, 1500.0) - 0.5) < TOL
+        # 400 points of difference = 10:1 odds.
+        assert abs(elo_expected_score(1900.0, 1500.0) - 10.0 / 11.0) < TOL
+
+    def test_goal_multiplier_world_football_elo(self) -> None:
+        assert elo_goal_multiplier(0) == 1.0
+        assert elo_goal_multiplier(1) == 1.0
+        assert elo_goal_multiplier(-1) == 1.0
+        assert elo_goal_multiplier(2) == 1.5
+        assert abs(elo_goal_multiplier(3) - 14.0 / 8.0) < TOL
+        assert abs(elo_goal_multiplier(-5) - 16.0 / 8.0) < TOL
+
+    def test_update_is_zero_sum_and_directional(self) -> None:
+        h, a = elo_update(1500.0, 1500.0, 2, 0)
+        assert abs((h + a) - 3000.0) < TOL
+        assert h > 1500.0 > a
+        # A home draw between equals costs the home side (home advantage was expected to win).
+        h_d, a_d = elo_update(1500.0, 1500.0, 1, 1)
+        assert h_d < 1500.0 < a_d
+        expected = elo_expected_score(1500.0, 1500.0, 65.0)
+        assert abs(h_d - (1500.0 + 20.0 * (0.5 - expected))) < TOL
+        # Bigger wins move ratings more.
+        h3, _ = elo_update(1500.0, 1500.0, 3, 0)
+        assert h3 - 1500.0 > h - 1500.0
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            (1500.0, 1500.0, -1, 0),
+            (1500.0, 1500.0, 1.5, 0),
+            (float("nan"), 1500.0, 1, 0),
+            (1500.0, float("inf"), 1, 0),
+        ],
+    )
+    def test_invalid_inputs_raise(self, args: tuple[float, float, int, int]) -> None:
+        with pytest.raises(ValueError):
+            elo_update(*args)
+
+    def test_invalid_k_and_goal_difference_raise(self) -> None:
+        with pytest.raises(ValueError):
+            elo_update(1500.0, 1500.0, 1, 0, k_factor=0.0)
+        with pytest.raises(ValueError):
+            elo_goal_multiplier(1.0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            elo_goal_multiplier(True)  # type: ignore[arg-type]

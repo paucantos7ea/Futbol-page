@@ -15,13 +15,14 @@ from backend.services.api_clients.base import BaseFootballClient
 from backend.services.api_clients.ingest_utils import (
     SyncReport,
     map_position,
-    match_has_player_stats,
+    needs_player_stats,
     parse_iso_utc,
     replace_player_match_stats,
+    sides_with_player_stats,
     to_float,
     to_int,
+    upsert_box_score_player,
     upsert_league,
-    upsert_player,
     upsert_team,
 )
 from backend.services.cache_guard import TTL_LEAGUES_SQUADS, TTL_MATCHES_STATS
@@ -317,12 +318,13 @@ class FootballStatsClient(BaseFootballClient):
                 )
                 if position is None:
                     position = existing.position if existing is not None else "MID"
-                player = upsert_player(
+                player = upsert_box_score_player(
                     db,
                     external_id=f"api_football:{player_raw['id']}",
                     team_id=team_id,
                     name=str(player_raw.get("name") or "Unknown"),
                     position=position,
+                    kickoff=match.kickoff_utc,
                     photo_url=player_raw.get("photo"),
                 )
                 shots = st.get("shots") or {}
@@ -357,8 +359,12 @@ class FootballStatsClient(BaseFootballClient):
             .order_by(Match.kickoff_utc.desc())
             .all()
         )
+        sides = sides_with_player_stats(db, [m.id for m in finished])
+        now = datetime.now(timezone.utc)
         missing = [
-            m for m in finished if m.home_shots is None or not match_has_player_stats(db, m.id)
+            m
+            for m in finished
+            if m.home_shots is None or needs_player_stats(m, sides.get(m.id, 0), now)
         ]
         if not missing:
             return

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -10,6 +10,7 @@ import {
   useReactTable,
 } from "@tanstack/react-table";
 import {
+  AlertTriangle,
   ArrowUpDown,
   CheckCircle2,
   Clock,
@@ -26,26 +27,48 @@ import { ValueBadge } from "../components/common/ValueBadge";
 import type { ValueBetOut } from "../types";
 import {
   formatDateTime,
+  formatKickoff,
   formatMarketLabel,
   formatOdd,
   formatPct,
   formatSelectionLabel,
   formatSignedPct,
   formatUnits,
+  parseApiDate,
 } from "../utils/format";
 
 const columnHelper = createColumnHelper<ValueBetOut>();
 
+// Values are the backend's market codes (ValueBet.market) or categories.
 const MARKET_FILTER_OPTIONS = [
   { value: "", label: "Todos los mercados" },
-  { value: "TEAM_MARKETS", label: "Mercados de Partido (1X2 / Totales / BTTS)" },
-  { value: "PLAYER_PROPS", label: "Player Props (Tiros / Goles / Tarjetas)" },
+  { value: "TEAM_MARKETS", label: "Mercados de partido (1X2 / goles / BTTS)" },
+  { value: "PLAYER_PROPS", label: "Player props (tiros / tarjetas)" },
   { value: "1X2", label: "Solo 1X2" },
-  { value: "OVER_UNDER_25", label: "Over/Under 2.5" },
-  { value: "BTTS", label: "Ambos Marcan (BTTS)" },
-  { value: "player_shots", label: "Tiros Jugador" },
-  { value: "player_shots_on_target", label: "Tiros a Puerta" },
+  { value: "OU_1.5", label: "Goles Más/Menos 1.5" },
+  { value: "OU_2.5", label: "Goles Más/Menos 2.5" },
+  { value: "OU_3.5", label: "Goles Más/Menos 3.5" },
+  { value: "BTTS", label: "Ambos marcan (BTTS)" },
+  { value: "PLAYER_SHOTS", label: "Tiros del jugador" },
+  { value: "PLAYER_SOT", label: "Tiros a puerta del jugador" },
+  { value: "PLAYER_CARDS", label: "Tarjeta al jugador" },
 ];
+
+// Players lab metric for each prop market (same mapping as the bot).
+const PROP_MARKET_METRIC: Record<string, string> = {
+  PLAYER_SHOTS: "shots",
+  PLAYER_SOT: "shots_on_target",
+  PLAYER_CARDS: "yellow_cards",
+};
+
+function playerLabLink(vb: ValueBetOut): string {
+  const params = new URLSearchParams();
+  if (vb.player_id !== null) params.set("playerId", String(vb.player_id));
+  const metric = PROP_MARKET_METRIC[vb.market];
+  if (metric) params.set("metric", metric);
+  if (vb.line !== null) params.set("line", String(vb.line));
+  return `/players?${params.toString()}`;
+}
 
 export function ValueRadarPage() {
   const queryClient = useQueryClient();
@@ -57,6 +80,20 @@ export function ValueRadarPage() {
   const [sorting, setSorting] = useState<SortingState>([{ id: "ev", desc: true }]);
   const [toast, setToast] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [simulatingId, setSimulatingId] = useState<number | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  // A new message replaces the previous one and gets its full time on screen.
+  const showToast = useCallback((type: "ok" | "err", text: string, ms: number) => {
+    setToast({ type, text });
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), ms);
+  }, []);
+  useEffect(
+    () => () => {
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    },
+    []
+  );
 
   const { data: leagues = [] } = useQuery({
     queryKey: ["leagues"],
@@ -104,32 +141,42 @@ export function ValueRadarPage() {
       setSimulatingId(null);
       queryClient.invalidateQueries({ queryKey: ["paper-bets"] });
       queryClient.invalidateQueries({ queryKey: ["paper-bet-metrics"] });
-      setToast({
-        type: "ok",
-        text: `Pick simulado: ${vb.player_name ?? `${vb.home_team_name} vs ${vb.away_team_name}`} · ${formatMarketLabel(vb.market)} @${formatOdd(vb.bookie_odd)}`,
-      });
-      window.setTimeout(() => setToast(null), 4500);
+      showToast(
+        "ok",
+        `Pick simulado: ${vb.player_name ?? `${vb.home_team_name} vs ${vb.away_team_name}`} · ${formatMarketLabel(vb.market)} (${formatSelectionLabel(vb.selection, vb.line)}) a ${formatOdd(vb.bookie_odd)} en ${vb.bookmaker}`,
+        4500
+      );
     },
     onError: (err: Error) => {
       setSimulatingId(null);
-      setToast({
-        type: "err",
-        text: err.message || "Error al simular el pick en Paper Betting.",
-      });
-      window.setTimeout(() => setToast(null), 5000);
+      showToast("err", err.message || "Error al simular el pick en Paper Betting.", 5000);
     },
   });
 
-  const items = radarData?.items ?? [];
+  // The radar refreshes every minute: a pick can kick off while the page is open.
+  const simulatePick = useCallback(
+    (vb: ValueBetOut) => {
+      const kickoff = parseApiDate(vb.kickoff_utc);
+      if (kickoff !== null && kickoff.getTime() <= Date.now()) {
+        showToast("err", "Ese partido ya ha empezado: solo se simulan apuestas antes del inicio.", 5000);
+        return;
+      }
+      simulateMutation.mutate(vb);
+    },
+    [simulateMutation, showToast]
+  );
 
+  const items = useMemo(() => radarData?.items ?? [], [radarData]);
+
+  // Only bookmakers that actually have picks stored (plus the selected one).
   const bookmakerOptions = useMemo(() => {
-    const defaults = ["Bet365", "Pinnacle", "Winamax", "Betfair"];
-    const set = new Set<string>(defaults);
+    const set = new Set<string>(radarData?.bookmakers ?? []);
     for (const item of items) {
       if (item.bookmaker) set.add(item.bookmaker);
     }
+    if (bookmaker) set.add(bookmaker);
     return Array.from(set).sort();
-  }, [items]);
+  }, [radarData, items, bookmaker]);
 
   const columns = useMemo(
     () => [
@@ -148,7 +195,7 @@ export function ValueRadarPage() {
                 {vb.is_player_prop && vb.player_name ? (
                   <>
                     <Link
-                      to={`/players?playerId=${vb.player_id ?? ""}`}
+                      to={playerLabLink(vb)}
                       className="font-semibold text-cyan-400 hover:text-cyan-300 transition-colors"
                     >
                       {vb.player_name}
@@ -171,7 +218,7 @@ export function ValueRadarPage() {
                   </Link>
                 )}
                 <div className="mt-0.5 text-[11px] text-slate-500 font-mono tabular-nums">
-                  {vb.league_name} · {formatDateTime(vb.kickoff_utc)}
+                  {vb.league_name} · {formatKickoff(vb.kickoff_utc)}
                 </div>
               </div>
             );
@@ -211,20 +258,20 @@ export function ValueRadarPage() {
         ),
       }),
       columnHelper.accessor("prob_bot", {
-        header: "Bot Prob / Justa",
+        header: "Prob. Bot / justa",
         cell: ({ row }) => (
           <div className="font-mono text-xs tabular-nums">
             <div className="text-cyan-400 font-semibold">
               {formatPct(row.original.prob_bot, 1)}
             </div>
             <div className="text-slate-400">
-              @{formatOdd(row.original.fair_odd_bot)}
+              justa {formatOdd(row.original.fair_odd_bot)}
             </div>
           </div>
         ),
       }),
       columnHelper.accessor("fair_prob_market_novig", {
-        header: "No-Vig Mkt",
+        header: "Mercado sin margen",
         cell: (info) => (
           <span className="font-mono text-xs text-slate-300 tabular-nums">
             {formatPct(info.getValue(), 1)}
@@ -248,7 +295,7 @@ export function ValueRadarPage() {
             </div>
             {row.original.edge_vs_market !== null && (
               <div className="text-[11px] text-slate-500">
-                vs Mkt {formatSignedPct(row.original.edge_vs_market, 1, true)}
+                vs mercado {formatSignedPct(row.original.edge_vs_market, 1, true)}
               </div>
             )}
           </div>
@@ -296,7 +343,7 @@ export function ValueRadarPage() {
             <button
               type="button"
               disabled={busy}
-              onClick={() => simulateMutation.mutate(vb)}
+              onClick={() => simulatePick(vb)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <Play className="h-3 w-3 fill-current" />
@@ -306,7 +353,7 @@ export function ValueRadarPage() {
         },
       }),
     ],
-    [simulateMutation, simulatingId]
+    [simulateMutation, simulatePick, simulatingId]
   );
 
   const table = useReactTable({
@@ -328,8 +375,9 @@ export function ValueRadarPage() {
             Radar de Value Bets (EV+)
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Mejor cuota por selección que supera la línea No-Vig de referencia (Pinnacle) y con EV positivo según la
-            probabilidad del bot (mezcla del modelo con el mercado).
+            Partidos aún no empezados. Mejor cuota por selección que supera la línea sin margen de
+            referencia (Pinnacle; si no cotiza, el consenso) y con EV positivo según Prob. Bot
+            (mezcla del modelo con el mercado).
           </p>
         </div>
       </div>
@@ -344,15 +392,21 @@ export function ValueRadarPage() {
           }`}
         >
           <span className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            {toast.type === "ok" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+            )}
             {toast.text}
           </span>
-          <Link
-            to="/paper-betting"
-            className="text-xs font-semibold underline hover:text-emerald-200 ml-4"
-          >
-            Ver en Paper Betting
-          </Link>
+          {toast.type === "ok" && (
+            <Link
+              to="/paper-betting"
+              className="text-xs font-semibold underline hover:text-emerald-200 ml-4"
+            >
+              Ver en Paper Betting
+            </Link>
+          )}
         </div>
       )}
 
@@ -479,7 +533,8 @@ export function ValueRadarPage() {
           </div>
         ) : items.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-400">
-            No se encontraron Value Bets con EV ≥ {minEvPct}% para los filtros actuales.
+            No hay value bets con EV ≥ {minEvPct}% para los filtros actuales en partidos que aún
+            no han empezado.
           </div>
         ) : (
           <div className="overflow-x-auto">

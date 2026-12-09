@@ -131,7 +131,7 @@ function MarketTooltip({
       <div className="flex justify-between gap-4">
         <span className="text-slate-400">Apuestas:</span>
         <span className="text-slate-200">
-          {item.bets_count} ({item.wins} W)
+          {item.bets_count} ({item.wins} ganadas)
         </span>
       </div>
       <div className="flex justify-between gap-4">
@@ -155,11 +155,23 @@ function MarketTooltip({
   );
 }
 
+// The API's category codes, in Spanish.
+const CATEGORY_LABELS: Record<string, string> = {
+  "1X2": "1X2",
+  Totals: "Goles Más/Menos",
+  BTTS: "Ambos marcan",
+  "Player Props": "Player props",
+};
+
 export function MarketBreakdownChart({ breakdown }: MarketBreakdownChartProps) {
+  const data = breakdown.map((row) => ({
+    ...row,
+    category: CATEGORY_LABELS[row.category] ?? row.category,
+  }));
   return (
     <div className="h-64 w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={breakdown} margin={{ top: 12, right: 16, left: -8, bottom: 4 }}>
+        <BarChart data={data} margin={{ top: 12, right: 16, left: -8, bottom: 4 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
           <XAxis
             dataKey="category"
@@ -179,7 +191,7 @@ export function MarketBreakdownChart({ breakdown }: MarketBreakdownChartProps) {
           />
           <ReferenceLine y={0} stroke="#475569" />
           <Bar dataKey="roi_pct" radius={[5, 5, 0, 0]} maxBarSize={44}>
-            {breakdown.map((entry, idx) => (
+            {data.map((entry, idx) => (
               <Cell
                 key={`mkt-${idx}`}
                 fill={entry.roi_pct >= 0 ? "#10b981" : "#f43f5e"}

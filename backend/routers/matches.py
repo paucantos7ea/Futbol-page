@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
-from backend.core.math_engine import evaluate_value, remove_vig
+from backend.core.math_engine import remove_vig
 from backend.core.player_props_engine import predict_player_prop
 from backend.database import get_db
 from backend.models import (
@@ -28,6 +29,7 @@ from backend.schemas import (
     BookmakerOddsComparison,
     LeagueOut,
     MatchDetailOut,
+    MatchMarketCardOut,
     MatchPlayerPropProjection,
     MatchSummaryOut,
     ModelPredictionOut,
@@ -35,13 +37,45 @@ from backend.schemas import (
 )
 from backend.services.bot_engine import (
     MATCH_MARKET_EXPECTED_SELECTIONS,
+    MODEL_HISTORY_MATCHES,
+    NEAR_CERTAIN_PROB,
     PLAYER_PROP_MARKET_STAT,
+    SHARP_BOOKMAKERS,
+    UNAVAILABLE_STATUSES,
+    best_price_by_selection,
+    blended_probability,
     compute_player_prop_factors,
+    current_snapshots,
     compute_team_strengths,
+    expected_minutes_from_records,
     get_settings_dict,
+    market_reference_novig,
+    player_stat_record,
+    prediction_prob_for_selection,
 )
+from backend.services.season import in_season
 
 router = APIRouter(tags=["matches"])
+
+# Match markets shown as cards on the match page (market, line).
+MARKET_CARD_SPECS: tuple[tuple[str, float | None], ...] = (
+    ("1X2", None),
+    ("OU_1.5", 1.5),
+    ("OU_2.5", 2.5),
+    ("OU_3.5", 3.5),
+    ("BTTS", None),
+)
+
+
+def _finite_or_none(value: float) -> float | None:
+    return value if math.isfinite(value) else None
+
+
+def _as_utc(value: datetime) -> datetime:
+    """A query datetime in UTC (naive values are read as UTC)."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 @router.get("/matches", response_model=list[MatchSummaryOut])
@@ -66,10 +100,14 @@ def list_matches(
         query = query.filter(Match.league_id == league_id)
     if status:
         query = query.filter(Match.status == status.upper())
+    # Kick-offs are stored in UTC and SQLite compares them as text: normalise any offset.
     if date_from is not None:
-        query = query.filter(Match.kickoff_utc >= date_from)
+        query = query.filter(Match.kickoff_utc >= _as_utc(date_from))
     if date_to is not None:
-        query = query.filter(Match.kickoff_utc <= date_to)
+        query = query.filter(Match.kickoff_utc <= _as_utc(date_to))
+    if date_from is None and date_to is None:
+        # Live databases keep earlier seasons: by default list this one (matchdays restart).
+        query = query.filter(*in_season(Match.kickoff_utc))
 
     if status and status.upper() == "FINISHED":
         query = query.order_by(Match.kickoff_utc.desc())
@@ -144,12 +182,18 @@ def get_match_detail(
             "expected_total_goals": pred.lambda_home + pred.lambda_away,
         }
 
-    # Oldest first so the latest capture (the closing line once the match has started) wins.
-    snapshots = (
-        db.query(OddsSnapshot)
-        .filter(OddsSnapshot.match_id == match.id)
-        .order_by(OddsSnapshot.captured_at.asc(), OddsSnapshot.id.asc())
-        .all()
+    # Prices of the latest capture before kick-off, as the radar reads them (the closing line
+    # once the match has started); oldest first so the latest price per key wins below.
+    kickoff_utc = _as_utc(match.kickoff_utc)
+    snapshots = current_snapshots(
+        [
+            snap
+            for snap in db.query(OddsSnapshot)
+            .filter(OddsSnapshot.match_id == match.id)
+            .order_by(OddsSnapshot.captured_at.asc(), OddsSnapshot.id.asc())
+            .all()
+            if _as_utc(snap.captured_at) <= kickoff_utc or match.status == "SCHEDULED"
+        ]
     )
 
     # Deduplicate latest snapshot per (bookmaker, market, line, player_id, selection)
@@ -164,6 +208,7 @@ def get_match_detail(
 
     odds_comparison: list[BookmakerOddsComparison] = []
     novig_1x2_acc: dict[str, list[float]] = defaultdict(list)
+    sharp_1x2: dict[str, float] | None = None
 
     for (bookie, market, line_val), sel_map in sorted(
         match_snaps.items(), key=lambda x: (x[0][1], str(x[0][2]), x[0][0])
@@ -181,6 +226,8 @@ def get_match_detail(
                     fair_dict[sel] = fp
                     if market == "1X2":
                         novig_1x2_acc[sel].append(fp)
+                if market == "1X2" and bookie in SHARP_BOOKMAKERS:
+                    sharp_1x2 = dict(fair_dict)
 
         odds_comparison.append(
             BookmakerOddsComparison(
@@ -193,8 +240,72 @@ def get_match_detail(
             )
         )
 
-    market_novig_1x2: dict[str, float] | None = None
-    if all(sel in novig_1x2_acc for sel in ("HOME", "DRAW", "AWAY")):
+    cfg = get_settings_dict(db)
+
+    # Match markets priced like the radar: model, market reference, Prob. Bot and best price
+    # (latest price per bookmaker, i.e. the closing line once the match has kicked off).
+    market_cards: list[MatchMarketCardOut] = []
+    if pred is not None:
+        latest_by_market: dict[str, list[OddsSnapshot]] = defaultdict(list)
+        for (_bookie, market, _line), sel_map in match_snaps.items():
+            latest_by_market[market].extend(sel_map.values())
+        for market, line_val in MARKET_CARD_SPECS:
+            selections = MATCH_MARKET_EXPECTED_SELECTIONS[market]
+            market_snaps = [s for s in latest_by_market.get(market, []) if s.odd_decimal > 1.0]
+            reference: dict[str, float] = {}
+            if market_snaps:
+                reference, _ = market_reference_novig(market_snaps, selections)
+            best_prices = best_price_by_selection(market_snaps)
+            for sel in selections:
+                p_model = prediction_prob_for_selection(pred, market, sel)
+                if p_model is None:
+                    continue
+                fair_market = reference.get(sel)
+                prob_bot = blended_probability(p_model, fair_market, cfg["model_weight"])
+                best = best_prices.get(sel)
+                market_cards.append(
+                    MatchMarketCardOut(
+                        market=market,
+                        selection=sel,
+                        line=line_val,
+                        prob_model=p_model,
+                        fair_odd_model=(1.0 / p_model) if p_model > 0.0 else None,
+                        fair_prob_market=fair_market,
+                        prob_bot=prob_bot,
+                        best_odd=best.odd_decimal if best is not None else None,
+                        best_bookmaker=best.bookmaker if best is not None else None,
+                        ev=(prob_bot * best.odd_decimal - 1.0) if best is not None else None,
+                    )
+                )
+        # Nobody prices double chance here. Each option is the sum of two 1X2 outcomes, and the
+        # blend is linear, so its Prob. Bot is the sum of their Prob. Bot (same for the market).
+        one_x_two = {card.selection: card for card in market_cards if card.market == "1X2"}
+        for sel, parts in (("1X", ("HOME", "DRAW")), ("X2", ("DRAW", "AWAY")), ("12", ("HOME", "AWAY"))):
+            if not all(part in one_x_two for part in parts):
+                continue
+            p_model = sum(one_x_two[part].prob_model for part in parts)
+            fair_parts = [one_x_two[part].fair_prob_market for part in parts]
+            fair_market = (
+                sum(f for f in fair_parts if f is not None)
+                if all(f is not None for f in fair_parts)
+                else None
+            )
+            market_cards.append(
+                MatchMarketCardOut(
+                    market="DOUBLE_CHANCE",
+                    selection=sel,
+                    prob_model=p_model,
+                    fair_odd_model=(1.0 / p_model) if p_model > 0.0 else None,
+                    fair_prob_market=fair_market,
+                    prob_bot=sum(one_x_two[part].prob_bot for part in parts),
+                )
+            )
+
+    # Same market reference as the radar: Pinnacle's no-vig line, else the consensus.
+    market_novig_1x2: dict[str, float] | None = sharp_1x2
+    if market_novig_1x2 is None and all(
+        sel in novig_1x2_acc for sel in ("HOME", "DRAW", "AWAY")
+    ):
         market_novig_1x2 = {
             sel: sum(novig_1x2_acc[sel]) / len(novig_1x2_acc[sel])
             for sel in ("HOME", "DRAW", "AWAY")
@@ -215,7 +326,6 @@ def get_match_detail(
 
     # Pre-match player prop projections. For a match already played only data from before its
     # kickoff is used, so the projection is what the bot could have known at the time.
-    cfg = get_settings_dict(db)
     cutoff = match.kickoff_utc if match.status != "SCHEDULED" else None
     strengths = compute_team_strengths(
         db, league.id, n0=cfg["bayesian_prior_n0"], before_dt=cutoff
@@ -225,15 +335,37 @@ def get_match_detail(
     if prop_snaps:
         prop_player_ids = sorted({pid for pid, _, _ in prop_snaps.keys()})
     else:
-        # Fallback: the 3 attacking/midfield players per side with most recent shots
+        # No prop prices: project the 3 forwards/midfielders per side who shot the most. Before
+        # kick-off only fit squad members count; for a match already played, only what was known
+        # at its kick-off (the side he played for, shots from earlier matches).
         prop_player_ids = []
         for side_team_id in (home_team.id, away_team.id):
+            total_shots = func.coalesce(func.sum(PlayerMatchStat.shots), 0)
             shots_query = (
-                db.query(Player.id, func.coalesce(func.sum(PlayerMatchStat.shots), 0))
-                .outerjoin(PlayerMatchStat, PlayerMatchStat.player_id == Player.id)
-                .filter(Player.team_id == side_team_id, Player.position.in_(["FWD", "MID"]))
-                .group_by(Player.id)
-                .order_by(func.coalesce(func.sum(PlayerMatchStat.shots), 0).desc(), Player.id.asc())
+                db.query(Player.id, total_shots)
+                .join(PlayerMatchStat, PlayerMatchStat.player_id == Player.id)
+                .join(Match, PlayerMatchStat.match_id == Match.id)
+                .filter(
+                    Player.position.in_(["FWD", "MID"]),
+                    PlayerMatchStat.minutes_played > 0,
+                    Match.status == "FINISHED",
+                )
+            )
+            if cutoff is None:
+                shots_query = shots_query.filter(
+                    Player.team_id == side_team_id,
+                    Player.in_squad.is_(True),
+                    Player.availability.notin_(sorted(UNAVAILABLE_STATUSES)),
+                )
+            else:
+                shots_query = shots_query.filter(
+                    Player.team_id == side_team_id,
+                    PlayerMatchStat.team_id == side_team_id,
+                    Match.kickoff_utc < cutoff,
+                )
+            shots_query = (
+                shots_query.group_by(Player.id)
+                .order_by(total_shots.desc(), Player.id.asc())
                 .limit(3)
             )
             prop_player_ids.extend(pid for pid, _ in shots_query.all())
@@ -248,25 +380,17 @@ def get_match_detail(
         .join(Match, PlayerMatchStat.match_id == Match.id)
         .filter(
             PlayerMatchStat.player_id.in_(prop_player_ids),
+            PlayerMatchStat.minutes_played > 0,
             Match.status == "FINISHED",
         )
     )
     if cutoff is not None:
         stat_query = stat_query.filter(Match.kickoff_utc < cutoff)
-    stat_rows = stat_query.order_by(Match.kickoff_utc.desc()).all()
+    stat_rows = stat_query.order_by(Match.kickoff_utc.desc(), PlayerMatchStat.id.desc()).all()
     history_by_player: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for st, k_utc in stat_rows:
-        if len(history_by_player[st.player_id]) < 20:
-            history_by_player[st.player_id].append(
-                {
-                    "kickoff_utc": k_utc,
-                    "is_home": st.is_home,
-                    "minutes_played": st.minutes_played,
-                    "shots": st.shots,
-                    "shots_on_target": st.shots_on_target,
-                    "yellow_cards": st.yellow_cards,
-                }
-            )
+        if len(history_by_player[st.player_id]) < MODEL_HISTORY_MATCHES:
+            history_by_player[st.player_id].append(player_stat_record(st, k_utc))
 
     prop_targets: list[tuple[int, str, float, list[OddsSnapshot]]] = []
     if prop_snaps:
@@ -282,10 +406,19 @@ def get_match_detail(
         records = history_by_player.get(pid, [])
         if player is None or not records:
             continue
+        # The radar's guards: a bookmaker line for a player of another club is a name-matching
+        # accident, and before kick-off nobody out of the squad, injured or suspended is priced.
+        if player.team_id not in team_name_map:
+            continue
+        if match.status == "SCHEDULED" and (
+            not player.in_squad or player.availability in UNAVAILABLE_STATUSES
+        ):
+            continue
         stat_key = PLAYER_PROP_MARKET_STAT[mkt]
         opp_factor, venue_factor = compute_player_prop_factors(
             match, player, stat_key, strengths
         )
+        expected_minutes = expected_minutes_from_records(records)
         proj = predict_player_prop(
             match_records=records,
             stat_key=stat_key,
@@ -293,26 +426,33 @@ def get_match_detail(
             opponent_factor=opp_factor,
             venue_factor=venue_factor,
             prior_n0=cfg["bayesian_prior_n0"],
+            expected_minutes=expected_minutes,
         )
         line_res = proj["lines"][str(float(line_val))]
 
         best_bookie: str | None = None
         best_odd: float | None = None
         best_ev: float | None = None
-        over_snaps = [s for s in snaps_list if s.selection == "OVER" and s.odd_decimal > 1.0]
-        if over_snaps:
-            top_snap = max(over_snaps, key=lambda s: s.odd_decimal)
+        prob_bot_over: float | None = None
+        prob_source = "model"
+        # Latest price per bookmaker and selection (the closing line once it kicked off).
+        latest: dict[tuple[str, str], OddsSnapshot] = {}
+        for snap in snaps_list:
+            latest[(snap.bookmaker, snap.selection)] = snap
+        current = list(latest.values())
+        # Same best price (and tie-break) as the radar.
+        top_snap = best_price_by_selection(current).get("OVER")
+        if top_snap is not None:
             best_bookie = top_snap.bookmaker
             best_odd = top_snap.odd_decimal
             p_over = line_res["prob_over"]
-            if 0.0 < p_over < 1.0:
-                best_ev = evaluate_value(
-                    prob_bot=p_over,
-                    bookie_odd=best_odd,
-                    kelly_fraction=cfg["kelly_fraction"],
-                    max_stake=cfg["max_stake_pct"],
-                    sample_size=int(proj["sample_size"]),
-                )["ev"]
+            # Like the radar, a near-certain model output is not a priceable pick.
+            if NEAR_CERTAIN_PROB < p_over < 1.0 - NEAR_CERTAIN_PROB:
+                reference, _ = market_reference_novig(current, ("OVER", "UNDER"))
+                fair_over = reference.get("OVER")
+                prob_bot_over = blended_probability(p_over, fair_over, cfg["model_weight"])
+                prob_source = "blend" if fair_over is not None else "model"
+                best_ev = prob_bot_over * best_odd - 1.0
 
         player_props_out.append(
             MatchPlayerPropProjection(
@@ -328,12 +468,18 @@ def get_match_detail(
                 mean_adj=proj["mean_adj"],
                 variance_adj=proj["variance_adj"],
                 prob_over=line_res["prob_over"],
-                fair_odd_over=line_res["fair_odd_over"],
+                fair_odd_over=_finite_or_none(line_res["fair_odd_over"]),
                 prob_under=line_res["prob_under"],
-                fair_odd_under=line_res["fair_odd_under"],
+                fair_odd_under=_finite_or_none(line_res["fair_odd_under"]),
                 best_bookmaker=best_bookie,
                 best_odd=best_odd,
                 ev=best_ev,
+                prob_bot_over=prob_bot_over,
+                prob_source=prob_source,
+                availability=player.availability,
+                status_note=player.status_note,
+                expected_minutes=expected_minutes,
+                model_matches=len(records),
             )
         )
 
@@ -362,6 +508,7 @@ def get_match_detail(
         prediction=pred_out,
         market_novig_1x2=market_novig_1x2,
         derived_markets=derived_markets,
+        market_cards=market_cards,
         odds_comparison=odds_comparison,
         value_bets=value_bets_out,
         player_props=player_props_out,

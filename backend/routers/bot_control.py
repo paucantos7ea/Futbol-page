@@ -13,6 +13,7 @@ from backend.schemas import (
     BotSettingsUpdate,
     BotStatusOut,
     LiveSyncOut,
+    MockDatasetOut,
 )
 from backend.services.bot_engine import (
     get_db_counts,
@@ -24,7 +25,7 @@ from backend.services.bot_engine import (
     update_settings_dict,
 )
 from backend.services.cache_guard import get_quota_usage
-from backend.services.seed_mock import seed_database
+from backend.services.seed_mock import mock_dataset_info, seed_database
 
 router = APIRouter(tags=["bot-control"])
 
@@ -37,6 +38,7 @@ def _build_status(db: Session) -> BotStatusOut:
     last_sync = get_last_live_sync()
     return BotStatusOut(
         data_mode=cfg["data_mode"],
+        mock_dataset=None if settings.is_live else MockDatasetOut(**mock_dataset_info(db)),
         stats_provider=settings.stats_provider,
         season=settings.season_label,
         odds_api_key_configured=bool(settings.THE_ODDS_API_KEY.strip()),
@@ -89,11 +91,11 @@ def update_bot_settings(
 
 @router.post("/bot/reset-mock", response_model=BotStatusOut)
 def reset_mock_data(db: Session = Depends(get_db)) -> BotStatusOut:
-    """Deterministically reset and re-seed the SQLite database with mock football data."""
+    """Rebuild the demo database (seed=42) from scratch, bot settings included."""
     if settings.is_live:
         raise HTTPException(
             status_code=409,
-            detail="Resetear datos mock solo está disponible con DATA_MODE=mock.",
+            detail="Regenerar la demo solo está disponible con DATA_MODE=mock.",
         )
     seed_database(db, force_reset=True)
     return _build_status(db)

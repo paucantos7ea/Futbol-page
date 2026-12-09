@@ -17,22 +17,30 @@ import httpx
 from sqlalchemy.orm import Session
 
 from backend.config import settings
-from backend.models import Match, Player
+from backend.models import Match, Player, Team
 from backend.services.api_clients.base import ApiResult, BaseFootballClient
 from backend.services.api_clients.ingest_utils import (
+    ROSTER_MIN_ATHLETES,
     SyncReport,
     assign_matchdays_by_order,
     map_position,
-    match_has_player_stats,
+    needs_player_stats,
     parse_iso_utc,
     replace_player_match_stats,
+    sides_with_player_stats,
     to_float,
     to_int,
+    upsert_box_score_player,
     upsert_league,
-    upsert_player,
     upsert_team,
 )
-from backend.services.cache_guard import TTL_LEAGUES_SQUADS, TTL_MATCHES_STATS
+from backend.services.cache_guard import (
+    TTL_LEAGUES_SQUADS,
+    TTL_MATCHES_STATS,
+    TTL_ROSTERS,
+    expire_cached_call,
+)
+from backend.services.season import season_bounds, season_team_ids
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +72,8 @@ CANCELLED_STATUS_NAMES = {
 }
 
 _CLOCK_RE = re.compile(r"(\d+)(?:'\s*)?(?:\+\s*(\d+))?")
+
+_DOUBTFUL_WORDS = ("day-to-day", "day to day", "questionable", "doubtful", "probable", "game time")
 
 
 def map_espn_status(status: dict[str, Any] | None) -> str:
@@ -152,6 +162,69 @@ def estimate_minutes_played(entry: dict[str, Any]) -> int:
     return max(1, off_minute - on_minute)
 
 
+def parse_availability(athlete: dict[str, Any]) -> tuple[str, str | None]:
+    """Map an ESPN roster athlete's injuries / status to (availability, short note)."""
+    raw_injuries = athlete.get("injuries")
+    injuries = [i for i in raw_injuries if isinstance(i, dict)] if isinstance(raw_injuries, list) else []
+    words: list[str] = []
+    note_parts: list[str] = []
+
+    def add(value: Any, to_note: bool = False) -> None:
+        if isinstance(value, str) and value.strip():
+            words.append(value.strip().lower())
+            if to_note and value.strip() not in note_parts:
+                note_parts.append(value.strip())
+
+    for injury in injuries:
+        add(injury.get("status"), to_note=True)
+        add(injury.get("description"))
+        kind = injury.get("type")
+        if isinstance(kind, dict):
+            add(kind.get("description"))
+            add(kind.get("name"))
+            add(kind.get("abbreviation"))
+        else:
+            add(kind)
+        details = injury.get("details")
+        if isinstance(details, dict):
+            add(details.get("type"), to_note=True)
+            add(details.get("detail"), to_note=True)
+            return_date = details.get("returnDate")
+            if isinstance(return_date, str) and return_date[:10]:
+                note_parts.append(f"vuelta prevista {return_date[:10]}")
+        add(injury.get("shortComment"), to_note=not note_parts)
+
+    status = athlete.get("status")
+    status_type = str(status.get("type") or "").lower() if isinstance(status, dict) else ""
+    text = " ".join(words)
+    note = " · ".join(note_parts)[:255] or None
+    if "suspen" in text or status_type == "suspended":
+        return "suspended", note
+    if injuries:
+        if any(word in text for word in _DOUBTFUL_WORDS):
+            return "doubtful", note
+        return "injured", note
+    if status_type in {"injured", "injury", "out"}:
+        return "injured", note
+    return "available", None
+
+
+def _roster_athletes(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Athletes of a team roster (flat list for soccer; grouped lists are flattened too)."""
+    raw = payload.get("athletes")
+    if not isinstance(raw, list):
+        return []
+    athletes: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("items"), list):
+            athletes.extend(a for a in item["items"] if isinstance(a, dict))
+        else:
+            athletes.append(item)
+    return athletes
+
+
 class EspnClient(BaseFootballClient):
     """Free current-season source for LaLiga and Premier League (no key, no published quota)."""
 
@@ -236,7 +309,7 @@ class EspnClient(BaseFootballClient):
     ) -> list[dict[str, Any]] | None:
         if slug in self._range_unsupported:
             return self._fetch_events_by_day(db, slug, start, end, ttl, report)
-        params = {"dates": f"{start:%Y%m%d}-{end:%Y%m%d}", "limit": 500}
+        params = self._window_params(start, end)
         result = self._request(db, f"/{slug}/scoreboard", params, ttl, report, quiet=True)
         if result.status == "cached":
             return []
@@ -250,6 +323,10 @@ class EspnClient(BaseFootballClient):
             return self._fetch_events_by_day(db, slug, start, end, ttl, report)
         report.add_error(f"ESPN /{slug}/scoreboard: {result.error}")
         return None
+
+    @staticmethod
+    def _window_params(start: date, end: date) -> dict[str, Any]:
+        return {"dates": f"{start:%Y%m%d}-{end:%Y%m%d}", "limit": 500}
 
     @staticmethod
     def _events_of(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -375,6 +452,105 @@ class EspnClient(BaseFootballClient):
                 match.home_corners = to_int(home_stats.get("wonCorners"))
                 match.away_corners = to_int(away_stats.get("wonCorners"))
 
+    # ------------------------------------------------------------------ rosters
+    def _apply_roster(
+        self, db: Session, team: Team, athletes: list[dict[str, Any]], now: datetime
+    ) -> int:
+        """Store a club's current squad: the roster is the authority on who is in it."""
+        seen: set[int] = set()
+        for athlete in athletes:
+            athlete_id = athlete.get("id")
+            name = str(athlete.get("displayName") or athlete.get("fullName") or "").strip()
+            if not athlete_id or not name:
+                continue
+            ext_id = f"espn:{athlete_id}"
+            player = db.query(Player).filter(Player.external_id == ext_id).first()
+            position_raw = athlete.get("position")
+            position = (
+                map_position(position_raw.get("abbreviation"), position_raw.get("name"))
+                if isinstance(position_raw, dict)
+                else None
+            )
+            if player is None:
+                player = Player(
+                    external_id=ext_id,
+                    team_id=team.id,
+                    name=name[:120],
+                    position=position or "MID",
+                    age=0,
+                )
+                db.add(player)
+            player.team_id = team.id
+            player.name = name[:120]
+            if position:
+                player.position = position
+            age = to_int(athlete.get("age"))
+            if age is not None and 14 <= age <= 50:
+                player.age = age
+            birth = parse_iso_utc(athlete.get("dateOfBirth"))
+            if birth is not None:
+                player.birth_date = birth.date()
+            jersey = to_int(athlete.get("jersey"))
+            player.jersey = jersey if jersey is not None and 0 <= jersey <= 99 else None
+            flag = athlete.get("flag")
+            nationality = athlete.get("citizenship") or (
+                flag.get("alt") if isinstance(flag, dict) else None
+            )
+            if isinstance(nationality, str) and nationality.strip():
+                player.nationality = nationality.strip()[:60]
+            player.availability, player.status_note = parse_availability(athlete)
+            player.in_squad = True
+            player.roster_synced_at = now
+            db.flush()
+            seen.add(player.id)
+        if len(seen) >= ROSTER_MIN_ATHLETES:
+            gone = (
+                db.query(Player)
+                .filter(
+                    Player.team_id == team.id,
+                    Player.external_id.like("espn:%"),
+                    ~Player.id.in_(seen),
+                    Player.in_squad.is_(True),
+                )
+                .all()
+            )
+            for player in gone:
+                player.in_squad = False
+                player.roster_synced_at = now
+        return len(seen)
+
+    def _sync_rosters(self, db: Session, league_id: int, slug: str, report: SyncReport) -> None:
+        """Refresh every club's squad once a day (shirt numbers, ages, injuries, transfers)."""
+        now = datetime.now(timezone.utc)
+        team_query = db.query(Team).filter(
+            Team.league_id == league_id, Team.external_id.like("espn:%")
+        )
+        playing = season_team_ids()
+        if playing is not None:
+            team_query = team_query.filter(Team.id.in_(playing))  # relegated clubs: no roster
+        teams = team_query.order_by(Team.id.asc()).all()
+        for team in teams:
+            if self._blocked:
+                return
+            team_ext = (team.external_id or "").split(":", 1)[-1]
+            result = self._request(
+                db, f"/{slug}/teams/{team_ext}/roster", {}, TTL_ROSTERS, report, quiet=True
+            )
+            if result.status == "cached":
+                continue
+            if not result.ok or not isinstance(result.payload, dict):
+                if result.status not in {"quota"} and not self._blocked:
+                    report.notes.append(f"Plantilla de {team.name} no disponible en ESPN.")
+                continue
+            try:
+                if self._apply_roster(db, team, _roster_athletes(result.payload), now):
+                    report.rosters_synced += 1
+                db.commit()
+            except Exception as exc:  # unexpected payload shape: keep the cycle alive
+                db.rollback()
+                logger.warning("ESPN roster %s could not be ingested: %s", team_ext, exc)
+                report.add_error(f"ESPN roster {team.name}: {exc.__class__.__name__}")
+
     # ------------------------------------------------------------------ match details
     def _ingest_summary(self, db: Session, match: Match, payload: dict[str, Any]) -> int:
         """Store team box score and player stats from an ESPN summary. Returns player rows."""
@@ -433,17 +609,13 @@ class EspnClient(BaseFootballClient):
                     continue  # unused substitute
                 position_raw = entry.get("position") or {}
                 position = map_position(position_raw.get("abbreviation"), position_raw.get("name"))
-                existing = (
-                    db.query(Player).filter(Player.external_id == f"espn:{athlete_id}").first()
-                )
-                if position is None:
-                    position = existing.position if existing is not None else "MID"
-                player = upsert_player(
+                player = upsert_box_score_player(
                     db,
                     external_id=f"espn:{athlete_id}",
                     team_id=team_id,
                     name=name,
                     position=position,
+                    kickoff=match.kickoff_utc,
                 )
                 rows.append(
                     {
@@ -475,10 +647,12 @@ class EspnClient(BaseFootballClient):
             .order_by(Match.kickoff_utc.desc())
             .all()
         )
+        sides = sides_with_player_stats(db, [m.id for m in finished])
+        now = datetime.now(timezone.utc)
         return [
             m
             for m in finished
-            if m.home_yellow_cards is None or not match_has_player_stats(db, m.id)
+            if m.home_yellow_cards is None or needs_player_stats(m, sides.get(m.id, 0), now)
         ]
 
     # ------------------------------------------------------------------ entrypoint
@@ -501,13 +675,30 @@ class EspnClient(BaseFootballClient):
                     if self._blocked:
                         break
                     continue
+                failed = False
                 for event in events:
-                    self._ingest_event(db, league.id, event, report)
+                    try:
+                        self._ingest_event(db, league.id, event, report)
+                        db.commit()
+                    except Exception as exc:  # one odd event must not drop the whole window
+                        db.rollback()
+                        failed = True
+                        logger.warning("ESPN event %s could not be ingested: %s", event.get("id"), exc)
+                        report.add_error(f"ESPN partido {event.get('id')}: {exc.__class__.__name__}")
+                if failed:
+                    # Ask for this window again next cycle instead of trusting the cache for days.
+                    expire_cached_call(
+                        db, self.provider, f"/{spec['slug']}/scoreboard", self._window_params(start, end)
+                    )
             db.flush()
-            assign_matchdays_by_order(db, league.id, "espn:")
+            season_bounds_now = season_bounds()
+            assign_matchdays_by_order(
+                db, league.id, "espn:", since=season_bounds_now[0] if season_bounds_now else None
+            )
             db.commit()
             if self._blocked:
                 break
+            self._sync_rosters(db, league.id, spec["slug"], report)
 
         budget = max(0, int(settings.STATS_MAX_DETAIL_REQUESTS_PER_CYCLE))
         missing: list[tuple[Match, str]] = []

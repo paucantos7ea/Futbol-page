@@ -438,3 +438,52 @@ def evaluate_value(
         "suggested_virtual_stake": suggested_virtual_stake,
         "confidence_score": confidence_score,
     }
+
+
+def elo_expected_score(
+    rating: float,
+    opponent_rating: float,
+    home_advantage: float = 0.0,
+) -> float:
+    """Expected score (win = 1, draw = 0.5, loss = 0) of ``rating`` against ``opponent_rating``.
+
+    ``home_advantage`` Elo points are added to ``rating`` (0 on neutral ground).
+    """
+    r = _check_finite(rating, "rating")
+    r_opp = _check_finite(opponent_rating, "opponent_rating")
+    adv = _check_finite(home_advantage, "home_advantage")
+    return 1.0 / (1.0 + 10.0 ** ((r_opp - r - adv) / 400.0))
+
+
+def elo_goal_multiplier(goal_difference: int) -> float:
+    """World Football Elo margin multiplier: 1 for 0-1 goals, 1.5 for 2, (11 + n) / 8 for n >= 3."""
+    if isinstance(goal_difference, bool) or not isinstance(goal_difference, int):
+        raise ValueError(f"goal_difference must be an integer, got {goal_difference!r}")
+    n = abs(goal_difference)
+    if n <= 1:
+        return 1.0
+    if n == 2:
+        return 1.5
+    return (11.0 + n) / 8.0
+
+
+def elo_update(
+    rating_home: float,
+    rating_away: float,
+    home_goals: int,
+    away_goals: int,
+    k_factor: float = 20.0,
+    home_advantage: float = 65.0,
+) -> tuple[float, float]:
+    """Both clubs' Elo after one match (zero-sum: what one gains the other loses)."""
+    r_h = _check_finite(rating_home, "rating_home")
+    r_a = _check_finite(rating_away, "rating_away")
+    hg = _check_non_neg_int(home_goals, "home_goals")
+    ag = _check_non_neg_int(away_goals, "away_goals")
+    k = _check_finite(k_factor, "k_factor")
+    if k <= 0.0:
+        raise ValueError(f"k_factor must be > 0.0, got {k}")
+    expected_home = elo_expected_score(r_h, r_a, home_advantage)
+    actual_home = 1.0 if hg > ag else (0.5 if hg == ag else 0.0)
+    delta = k * elo_goal_multiplier(hg - ag) * (actual_home - expected_home)
+    return r_h + delta, r_a - delta

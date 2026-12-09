@@ -27,6 +27,7 @@ import {
   formatOdd,
   formatPct,
   formatSelectionLabel,
+  formatStatus,
   formatUnits,
 } from "../utils/format";
 
@@ -35,6 +36,7 @@ const STATUS_TABS = [
   { value: "PENDING", label: "Pendientes" },
   { value: "WON", label: "Ganadas" },
   { value: "LOST", label: "Perdidas" },
+  { value: "VOID", label: "Nulas" },
 ];
 
 export function PaperBettingPage() {
@@ -122,11 +124,11 @@ export function PaperBettingPage() {
           icon={<Percent className="h-4 w-4 text-emerald-400" />}
         />
         <KpiCard
-          label="Hit Rate % · Cuota Media W"
+          label="Acierto % · cuota media ganada"
           value={metrics ? `${metrics.hit_rate_pct.toFixed(1)}%` : "—"}
           sublabel={
             metrics
-              ? `${metrics.wins}W - ${metrics.losses}L · Media W @${formatOdd(
+              ? `${metrics.wins} ganadas - ${metrics.losses} perdidas · cuota media ${formatOdd(
                   metrics.avg_winning_odd
                 )}`
               : undefined
@@ -173,7 +175,7 @@ export function PaperBettingPage() {
                 }`
               : "—"
           }
-          sublabel="Menor valor = mejor calibración"
+          sublabel="Menor = mejor · 1X2 al azar (1/3 cada uno) = 0.667"
           tone="cyan"
           icon={<BarChart2 className="h-4 w-4 text-cyan-400" />}
         />
@@ -225,7 +227,7 @@ export function PaperBettingPage() {
               ROI % por Categoría de Mercado
             </h2>
             <p className="text-xs text-slate-400">
-              1X2 · Totales · BTTS · Player Props
+              1X2 · Goles Más/Menos · Ambos marcan · Player props
             </p>
           </div>
           {loadingMetrics ? (
@@ -318,12 +320,12 @@ export function PaperBettingPage() {
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-300">{bet.bookmaker}</td>
                     <td className="px-4 py-3 font-mono font-bold text-amber-400 tabular-nums">
-                      @{formatOdd(bet.odd_taken)}
+                      {formatOdd(bet.odd_taken)}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs tabular-nums">
                       {bet.closing_odd !== null ? (
                         <div>
-                          <div className="text-slate-300">@{formatOdd(bet.closing_odd)}</div>
+                          <div className="text-slate-300">{formatOdd(bet.closing_odd)}</div>
                           {bet.clv !== null && (
                             <div
                               className={
@@ -331,7 +333,7 @@ export function PaperBettingPage() {
                               }
                             >
                               CLV {bet.clv >= 0 ? "+" : ""}
-                              {(bet.clv * 100).toFixed(2)}%
+                              {bet.clv.toFixed(2)}%
                             </div>
                           )}
                         </div>
@@ -347,7 +349,7 @@ export function PaperBettingPage() {
                     </td>
                     <td className="px-4 py-3">
                       <ValueBadge variant={statusToVariant(bet.status)}>
-                        {bet.status}
+                        {formatStatus(bet.status)}
                       </ValueBadge>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs font-bold tabular-nums">

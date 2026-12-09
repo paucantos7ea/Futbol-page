@@ -7,7 +7,7 @@ import logging
 import threading
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import func
@@ -17,6 +17,7 @@ from backend.config import settings
 from backend.core.math_engine import (
     bayesian_shrinkage,
     blend_with_market,
+    elo_update,
     evaluate_value,
     expected_goals_lambdas,
     football_poisson_model,
@@ -38,7 +39,7 @@ from backend.models import (
     ValueBet,
 )
 from backend.services.api_clients.football_stats_client import build_stats_client
-from backend.services.api_clients.ingest_utils import SyncReport
+from backend.services.api_clients.ingest_utils import PLAYER_STATS_GRACE, SyncReport
 from backend.services.api_clients.odds_api_client import OddsApiClient, OddsSyncReport
 
 logger = logging.getLogger(__name__)
@@ -78,9 +79,35 @@ MATCH_MARKET_EXPECTED_SELECTIONS: dict[str, tuple[str, ...]] = {
 # (same rule as the mock seed, which starts at matchday 6).
 MIN_PRIOR_MATCHES_FOR_BACKFILL = 5
 
+# Club Elo replayed from this season's league results (World Football Elo style).
+ELO_START = 1500.0
+ELO_K_FACTOR = 20.0
+ELO_HOME_ADVANTAGE = 65.0
+
+# Appearances used to estimate how long a player stays on the pitch when he plays.
+EXPECTED_MINUTES_WINDOW = 10
+# Matches played behind every prop projection (radar, match page and players lab).
+MODEL_HISTORY_MATCHES = 20
+
+# Players the radar does not price props for (ESPN injury / suspension status).
+UNAVAILABLE_STATUSES: frozenset[str] = frozenset({"injured", "suspended"})
+
+# Model probabilities this close to 0 or 1 are not priced (no pick, no Prob. Bot).
+NEAR_CERTAIN_PROB = 0.005
+
+# Snapshots captured this close to a match's latest capture come from the same odds request
+# (requests for one match are hours apart: ODDS_REFRESH_HOURS >= 6).
+CAPTURE_BATCH_WINDOW = timedelta(minutes=10)
+
+# A player prop whose side never got a box score is voided after this long (the stats
+# clients keep re-fetching a half-empty box score during the same window).
+PROP_STATS_GRACE = PLAYER_STATS_GRACE
+
 _scheduler_lock = threading.Lock()
 # Serializes bot cycles and recalculations (scheduler thread vs. "Ejecutar Bot" vs. settings).
 _cycle_lock = threading.RLock()
+# Public handle for code that rewrites the whole database (the demo seed).
+cycle_lock = _cycle_lock
 _scheduler: BackgroundScheduler | None = None
 _last_run_at: datetime | None = None
 _last_live_sync: dict[str, Any] | None = None
@@ -94,6 +121,100 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 def _clamp_prob(p: float) -> float:
     return min(max(float(p), 1e-9), 1.0 - 1e-9)
+
+
+def expected_minutes_from_records(
+    records: Sequence[Mapping[str, Any]],
+    window: int = EXPECTED_MINUTES_WINDOW,
+) -> float | None:
+    """Average minutes over the player's last ``window`` appearances (records newest first).
+
+    Player props are voided when the player does not play, so projections are conditional on
+    him appearing: a regular starter projects ~85 minutes, an impact substitute ~20.
+    Returns None when he has no appearance with minutes.
+    """
+    played = [
+        float(rec.get("minutes_played") or 0)
+        for rec in records
+        if float(rec.get("minutes_played") or 0) > 0.0
+    ][: max(1, int(window))]
+    if not played:
+        return None
+    return sum(played) / len(played)
+
+
+def player_stat_value(stat: PlayerMatchStat, stat_key: str) -> float:
+    """Value used to settle a player prop. Cards markets count any card, red included."""
+    if stat_key == "yellow_cards":
+        return float(stat.yellow_cards or 0) + float(stat.red_cards or 0)
+    return float(getattr(stat, stat_key) or 0)
+
+
+PROP_RECORD_STATS: tuple[str, ...] = (
+    "goals",
+    "assists",
+    "shots",
+    "shots_on_target",
+    "fouls_committed",
+    "yellow_cards",
+    "passes_completed",
+    "tackles",
+)
+
+
+def player_stat_record(stat: PlayerMatchStat, kickoff_utc: datetime) -> dict[str, Any]:
+    """History record behind every prop projection (radar, match page and players lab).
+
+    Values are the ones a bet settles on (``player_stat_value``), so the model, the hit rates
+    and the settlement always count the same thing.
+    """
+    record: dict[str, Any] = {
+        "match_id": stat.match_id,
+        "kickoff_utc": kickoff_utc,
+        "is_home": stat.is_home,
+        "minutes_played": stat.minutes_played,
+    }
+    for key in PROP_RECORD_STATS:
+        record[key] = player_stat_value(stat, key)
+    return record
+
+
+def update_elo_ratings(db: Session) -> int:
+    """Replay every finished league match in kick-off order and store each club's Elo.
+
+    Deterministic and idempotent (every club starts the season at ELO_START), so the rating
+    only depends on stored results, in mock and in live mode. Returns the clubs updated.
+    """
+    updated = 0
+    for league in db.query(League).all():
+        teams = db.query(Team).filter(Team.league_id == league.id).all()
+        ratings = {team.id: ELO_START for team in teams}
+        results = (
+            db.query(Match)
+            .filter(
+                Match.league_id == league.id,
+                Match.status == "FINISHED",
+                Match.home_goals.isnot(None),
+                Match.away_goals.isnot(None),
+            )
+            .order_by(Match.kickoff_utc.asc(), Match.id.asc())
+            .all()
+        )
+        for match in results:
+            r_home = ratings.get(match.home_team_id, ELO_START)
+            r_away = ratings.get(match.away_team_id, ELO_START)
+            ratings[match.home_team_id], ratings[match.away_team_id] = elo_update(
+                r_home,
+                r_away,
+                int(match.home_goals or 0),
+                int(match.away_goals or 0),
+                k_factor=ELO_K_FACTOR,
+                home_advantage=ELO_HOME_ADVANTAGE,
+            )
+        for team in teams:
+            team.elo_rating = ratings[team.id]
+            updated += 1
+    return updated
 
 
 def get_settings_dict(db: Session) -> dict[str, Any]:
@@ -419,28 +540,53 @@ def mark_closing_lines(db: Session) -> int:
     flagged = 0
     for match in started:
         kickoff = _ensure_utc(match.kickoff_utc)
-        latest: dict[tuple[Any, ...], OddsSnapshot] = {}
-        for snap in db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all():
-            captured = _ensure_utc(snap.captured_at)
-            if captured > kickoff:
-                continue
-            key = (snap.bookmaker, snap.market, snap.selection, snap.line, snap.player_id)
-            prev = latest.get(key)
-            if prev is None or captured >= _ensure_utc(prev.captured_at):
-                latest[key] = snap
-        for snap in latest.values():
+        pre_match = [
+            snap
+            for snap in db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
+            if _ensure_utc(snap.captured_at) <= kickoff
+        ]
+        # The last capture before kick-off: a line or bookmaker missing from it had been
+        # withdrawn, so its older price is not a closing line.
+        for snap in current_snapshots(pre_match):
             snap.is_closing_line = True
             flagged += 1
     return flagged
 
 
+def current_snapshots(snapshots: Sequence[OddsSnapshot]) -> list[OddsSnapshot]:
+    """The prices still on offer: for each match, the snapshots of its latest capture.
+
+    Each odds request answers with every bookmaker and line on offer at that moment, so a line
+    or a bookmaker missing from the latest answer has been withdrawn and its older price is
+    stale. Match markets and player props come from different requests, so each kind has its
+    own latest capture; snapshots within ``CAPTURE_BATCH_WINDOW`` of it belong to it.
+    """
+    latest: dict[tuple[int, bool], datetime] = {}
+    for snap in snapshots:
+        key = (snap.match_id, snap.player_id is not None)
+        captured = _ensure_utc(snap.captured_at)
+        if key not in latest or captured > latest[key]:
+            latest[key] = captured
+    return [
+        snap
+        for snap in snapshots
+        if _ensure_utc(snap.captured_at)
+        >= latest[(snap.match_id, snap.player_id is not None)] - CAPTURE_BATCH_WINDOW
+    ]
+
+
 def _closing_odd_for_bet(db: Session, bet: PaperBet, match_id: int) -> float | None:
-    """Closing price for a bet: same bookmaker first, then the sharp book, then any book."""
+    """Closing price for a bet: same bookmaker first, then the sharp book, then any book.
+
+    Only prices captured after the bet was placed count: a "closing line" from the same capture
+    as the price taken says nothing about how the market moved (CLV stays empty, not 0 %).
+    """
     query = db.query(OddsSnapshot).filter(
         OddsSnapshot.match_id == match_id,
         OddsSnapshot.market == bet.market,
         OddsSnapshot.selection == bet.selection,
         OddsSnapshot.is_closing_line.is_(True),
+        OddsSnapshot.captured_at > _ensure_utc(bet.placed_at),
     )
     query = (
         query.filter(OddsSnapshot.player_id.is_(None))
@@ -511,6 +657,36 @@ def _market_reference_novig(
     return consensus, avg_margin
 
 
+def market_reference_novig(
+    snapshots: list[OddsSnapshot],
+    expected_selections: tuple[str, ...],
+) -> tuple[dict[str, float], float]:
+    """Public entry point for the radar's market reference (used by the match page)."""
+    return _market_reference_novig(snapshots, expected_selections)
+
+
+def prediction_prob_for_selection(
+    pred: ModelPrediction, market: str, selection: str
+) -> float | None:
+    """Model probability of a match-market selection (public, used by the match page)."""
+    return _prediction_prob_for_selection(pred, market, selection)
+
+
+def best_price_by_selection(snapshots: list[OddsSnapshot]) -> dict[str, OddsSnapshot]:
+    """Best decimal odd per selection, same tie-break as the radar (public)."""
+    return _best_price_by_selection(snapshots)
+
+
+def blended_probability(
+    model_prob: float, fair_market_prob: float | None, model_weight: float
+) -> float:
+    """Prob. Bot exactly as the radar computes it: model blended with the no-vig market."""
+    p_model = _clamp_prob(model_prob)
+    if fair_market_prob is None:
+        return p_model
+    return blend_with_market(p_model, _clamp_prob(fair_market_prob), model_weight)
+
+
 def _best_price_by_selection(snapshots: list[OddsSnapshot]) -> dict[str, OddsSnapshot]:
     """Keep only the best available decimal odd per selection (ties broken by bookmaker name)."""
     best: dict[str, OddsSnapshot] = {}
@@ -526,17 +702,19 @@ def _best_price_by_selection(snapshots: list[OddsSnapshot]) -> dict[str, OddsSna
 def _load_player_history(
     db: Session,
     player_ids: list[int],
-    limit_per_player: int = 20,
+    limit_per_player: int = MODEL_HISTORY_MATCHES,
 ) -> dict[int, list[dict[str, Any]]]:
     """Load recent finished match stat records for a set of players."""
     if not player_ids:
         return {}
 
+    # Only matches he actually played (an unused substitute is not a 0), like the players lab.
     rows = (
         db.query(PlayerMatchStat, Match.kickoff_utc)
         .join(Match, PlayerMatchStat.match_id == Match.id)
         .filter(
             PlayerMatchStat.player_id.in_(player_ids),
+            PlayerMatchStat.minutes_played > 0,
             Match.status == "FINISHED",
         )
         .order_by(Match.kickoff_utc.desc(), PlayerMatchStat.id.desc())
@@ -548,22 +726,7 @@ def _load_player_history(
         bucket = grouped[stat.player_id]
         if len(bucket) >= limit_per_player:
             continue
-        bucket.append(
-            {
-                "match_id": stat.match_id,
-                "kickoff_utc": kickoff_utc,
-                "is_home": stat.is_home,
-                "minutes_played": stat.minutes_played,
-                "goals": stat.goals,
-                "assists": stat.assists,
-                "shots": stat.shots,
-                "shots_on_target": stat.shots_on_target,
-                "fouls_committed": stat.fouls_committed,
-                "yellow_cards": stat.yellow_cards,
-                "passes_completed": stat.passes_completed,
-                "tackles": stat.tackles,
-            }
-        )
+        bucket.append(player_stat_record(stat, kickoff_utc))
     return grouped
 
 
@@ -621,34 +784,40 @@ def settle_pending_paper_bets(db: Session) -> int:
                 outcome = "WON" if not both_scored else "LOST"
         elif bet.market in PLAYER_PROP_MARKET_STAT and bet.player_id is not None:
             stat_key = PLAYER_PROP_MARKET_STAT[bet.market]
-            match_has_stats = (
-                db.query(PlayerMatchStat.id)
-                .filter(PlayerMatchStat.match_id == match.id)
-                .first()
-                is not None
+            # Live mode downloads player stats after the final whistle: wait until the
+            # player's side has its box score instead of voiding the bet.
+            bet_player = db.get(Player, bet.player_id)
+            stats_query = db.query(PlayerMatchStat.id).filter(
+                PlayerMatchStat.match_id == match.id
             )
-            if not match_has_stats:
-                # Live mode downloads player stats after the final whistle: wait for them
-                # instead of voiding the bet.
-                continue
-            p_stat = (
-                db.query(PlayerMatchStat)
-                .filter(
-                    PlayerMatchStat.match_id == match.id,
-                    PlayerMatchStat.player_id == bet.player_id,
-                )
-                .first()
-            )
-            if p_stat is None or p_stat.minutes_played <= 0 or bet.line is None:
-                outcome = "VOID"
+            if bet_player is not None and bet_player.team_id in (
+                match.home_team_id,
+                match.away_team_id,
+            ):
+                stats_query = stats_query.filter(PlayerMatchStat.team_id == bet_player.team_id)
+            if stats_query.first() is None:
+                if now - _ensure_utc(match.kickoff_utc) < PROP_STATS_GRACE:
+                    continue
+                outcome = "VOID"  # the box score never arrived: refund instead of waiting forever
             else:
-                stat_val = float(getattr(p_stat, stat_key))
-                if stat_val == bet.line:
+                p_stat = (
+                    db.query(PlayerMatchStat)
+                    .filter(
+                        PlayerMatchStat.match_id == match.id,
+                        PlayerMatchStat.player_id == bet.player_id,
+                    )
+                    .first()
+                )
+                if p_stat is None or p_stat.minutes_played <= 0 or bet.line is None:
                     outcome = "VOID"
-                elif bet.selection == "OVER":
-                    outcome = "WON" if stat_val > bet.line else "LOST"
-                elif bet.selection == "UNDER":
-                    outcome = "WON" if stat_val < bet.line else "LOST"
+                else:
+                    stat_val = player_stat_value(p_stat, stat_key)
+                    if stat_val == bet.line:
+                        outcome = "VOID"
+                    elif bet.selection == "OVER":
+                        outcome = "WON" if stat_val > bet.line else "LOST"
+                    elif bet.selection == "UNDER":
+                        outcome = "WON" if stat_val < bet.line else "LOST"
 
         if outcome is None:
             continue
@@ -704,6 +873,10 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             .all()
         )
         for match in scheduled:
+            # A match whose status lags behind its kick-off keeps its last pre-match prediction
+            # (and gets no picks): nothing learnt after kick-off may enter it.
+            if _ensure_utc(match.kickoff_utc) <= now:
+                continue
             pred = _upsert_match_prediction(db, match, strengths, rho, now)
             predictions_by_match[match.id] = pred
             predictions_updated += 1
@@ -723,6 +896,7 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             db, missing_finished, league.id, n0, rho
         )
 
+    update_elo_ratings(db)
     db.flush()
 
     # Safely clear old ValueBet records without breaking PaperBet FK integrity
@@ -733,9 +907,11 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
     db.query(ValueBet).delete(synchronize_session=False)
     db.flush()
 
+    # Only matches that have not kicked off yet: a stale "SCHEDULED" status (provider lag)
+    # must never turn pre-match prices into picks once the ball is rolling.
     scheduled_matches = (
         db.query(Match)
-        .filter(Match.status == "SCHEDULED")
+        .filter(Match.status == "SCHEDULED", Match.kickoff_utc > now)
         .all()
     )
     scheduled_map = {m.id: m for m in scheduled_matches}
@@ -756,7 +932,7 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
     ):
         predictions_by_match.setdefault(mid, pred)
 
-    snapshots = (
+    snapshots = current_snapshots(
         db.query(OddsSnapshot)
         .filter(
             OddsSnapshot.match_id.in_(list(scheduled_map.keys())),
@@ -794,7 +970,9 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
         if player_ids_needed
         else {}
     )
-    player_history = _load_player_history(db, list(player_ids_needed), limit_per_player=20)
+    player_history = _load_player_history(
+        db, list(player_ids_needed), limit_per_player=MODEL_HISTORY_MATCHES
+    )
 
     created_vbs: list[ValueBet] = []
 
@@ -873,9 +1051,10 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
                 continue
             expected_sels = MATCH_MARKET_EXPECTED_SELECTIONS[market]
 
-            h_sample = int(strengths.get("teams", {}).get(match.home_team_id, {}).get("sample_size", 15))
-            a_sample = int(strengths.get("teams", {}).get(match.away_team_id, {}).get("sample_size", 15))
-            sample_size = min(h_sample, a_sample) if (h_sample and a_sample) else 15
+            # A club without league games yet (matchday 1, promoted side) has no sample.
+            h_sample = int(strengths.get("teams", {}).get(match.home_team_id, {}).get("sample_size", 0))
+            a_sample = int(strengths.get("teams", {}).get(match.away_team_id, {}).get("sample_size", 0))
+            sample_size = min(h_sample, a_sample)
 
             model_probs: dict[str, float] = {}
             for sel in expected_sels:
@@ -889,7 +1068,15 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
 
         elif player_id is not None and market in PLAYER_PROP_MARKET_STAT and line_val is not None:
             player = players_map.get(player_id)
-            if player is None:
+            # A player who left the club's roster (or now plays for a third club) can only be a
+            # name-matching accident, and one listed as injured or suspended is not expected
+            # to play.
+            if (
+                player is None
+                or player.team_id not in (match.home_team_id, match.away_team_id)
+                or not player.in_squad
+                or player.availability in UNAVAILABLE_STATUSES
+            ):
                 continue
             stat_key = PLAYER_PROP_MARKET_STAT[market]
             records = player_history.get(player_id, [])
@@ -906,6 +1093,7 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
                 opponent_factor=opp_factor,
                 venue_factor=venue_factor,
                 prior_n0=n0,
+                expected_minutes=expected_minutes_from_records(records),
             )
             line_res = prop_pred["lines"].get(str(float(line_val)))
             if line_res is None:
@@ -914,7 +1102,7 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             prop_probs: dict[str, float] = {}
             for sel, raw_prob in (("OVER", line_res["prob_over"]), ("UNDER", line_res["prob_under"])):
                 # Near-certain model outputs are not priceable picks.
-                if 0.005 < raw_prob < 0.995:
+                if NEAR_CERTAIN_PROB < raw_prob < 1.0 - NEAR_CERTAIN_PROB:
                     prop_probs[sel] = raw_prob
 
             _scan_selections(
@@ -1054,6 +1242,16 @@ def run_bot_cycle(db: Session) -> dict[str, Any]:
 def _scheduled_job() -> None:
     db = SessionLocal()
     try:
+        if not settings.is_live:
+            # Keep the demo calendar current: once its next round kicks off, rebuild it so no
+            # "upcoming" match ever sits in the past. seed_mock imports this module.
+            from backend.services.seed_mock import ensure_mock_dataset
+
+            with _cycle_lock:
+                reason = ensure_mock_dataset(db)
+            if reason is not None:
+                logger.info("Demo dataset rebuilt (%s).", reason)
+                return
         run_bot_cycle(db)
     except Exception:
         logger.exception("Scheduled Football Quant bot cycle failed")
@@ -1129,5 +1327,12 @@ def get_db_counts(db: Session) -> dict[str, int]:
         "matches_scheduled": int(
             db.query(func.count(Match.id)).filter(Match.status == "SCHEDULED").scalar() or 0
         ),
-        "active_value_bets": int(db.query(func.count(ValueBet.id)).scalar() or 0),
+        # Same picks the radar lists: matches that have not kicked off yet.
+        "active_value_bets": int(
+            db.query(func.count(ValueBet.id))
+            .join(Match, ValueBet.match_id == Match.id)
+            .filter(Match.status == "SCHEDULED", Match.kickoff_utc > datetime.now(timezone.utc))
+            .scalar()
+            or 0
+        ),
     }

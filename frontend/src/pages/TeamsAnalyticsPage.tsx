@@ -11,17 +11,32 @@ import {
 } from "@tanstack/react-table";
 import { ArrowUpDown, Shield, X } from "lucide-react";
 import { fetchLeagues, fetchTeamDetail, fetchTeams } from "../api/client";
-import type { TeamAnalyticsOut } from "../types";
-import { formatDateTime, formatOdd, formatPct } from "../utils/format";
+import type { MatchSummaryOut, TeamAnalyticsOut } from "../types";
+import { formatKickoff, formatOdd, formatPct, formatShortDate } from "../utils/format";
 
 const columnHelper = createColumnHelper<TeamAnalyticsOut>();
+
+/** Result from the club's point of view: V (win), E (draw) or D (loss). */
+function resultFor(teamId: number, m: MatchSummaryOut): "V" | "E" | "D" | null {
+  if (m.home_goals === null || m.away_goals === null) return null;
+  const own = m.home_team.id === teamId ? m.home_goals : m.away_goals;
+  const other = m.home_team.id === teamId ? m.away_goals : m.home_goals;
+  if (own > other) return "V";
+  if (own === other) return "E";
+  return "D";
+}
+
+const RESULT_CLASSES: Record<"V" | "E" | "D", string> = {
+  V: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  E: "bg-slate-600/30 text-slate-200 border-slate-500/40",
+  D: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+};
 
 export function TeamsAnalyticsPage() {
   const [leagueId, setLeagueId] = useState<string>("");
   const [selectedTeamId, setSelectedTeamId] = useState<number | null>(null);
-  const [sorting, setSorting] = useState<SortingState>([
-    { id: "points", desc: true },
-  ]);
+  // Default order = the API's: league, then table position.
+  const [sorting, setSorting] = useState<SortingState>([]);
 
   const { data: leagues = [] } = useQuery({
     queryKey: ["leagues"],
@@ -47,13 +62,10 @@ export function TeamsAnalyticsPage() {
 
   const columns = useMemo(
     () => [
-      columnHelper.display({
-        id: "pos",
+      columnHelper.accessor("rank", {
         header: "Pos",
-        cell: ({ row }) => (
-          <span className="font-mono text-xs text-slate-400 tabular-nums">
-            {row.index + 1}
-          </span>
+        cell: (info) => (
+          <span className="font-mono text-xs text-slate-400 tabular-nums">{info.getValue()}</span>
         ),
       }),
       columnHelper.accessor("name", {
@@ -92,7 +104,7 @@ export function TeamsAnalyticsPage() {
       }),
       columnHelper.display({
         id: "home_goals",
-        header: "GF/GA Loc",
+        header: "GF/GC local",
         cell: ({ row }) => (
           <span className="font-mono text-xs text-cyan-300 tabular-nums">
             {row.original.gf_home}/{row.original.ga_home}
@@ -101,7 +113,7 @@ export function TeamsAnalyticsPage() {
       }),
       columnHelper.display({
         id: "away_goals",
-        header: "GF/GA Vis",
+        header: "GF/GC visit.",
         cell: ({ row }) => (
           <span className="font-mono text-xs text-amber-300 tabular-nums">
             {row.original.gf_away}/{row.original.ga_away}
@@ -109,7 +121,7 @@ export function TeamsAnalyticsPage() {
         ),
       }),
       columnHelper.accessor("smoothed_attack_home", {
-        header: "Atq/Def Loc",
+        header: "Atq/Def local",
         cell: ({ row }) => (
           <span className="font-mono text-xs tabular-nums whitespace-nowrap">
             <span className="text-emerald-400">
@@ -123,7 +135,7 @@ export function TeamsAnalyticsPage() {
         ),
       }),
       columnHelper.accessor("smoothed_attack_away", {
-        header: "Atq/Def Vis",
+        header: "Atq/Def visit.",
         cell: ({ row }) => (
           <span className="font-mono text-xs tabular-nums whitespace-nowrap">
             <span className="text-emerald-400">
@@ -136,24 +148,25 @@ export function TeamsAnalyticsPage() {
           </span>
         ),
       }),
+      // The API sends these two as percentages (0-100).
       columnHelper.accessor("over_25_pct", {
-        header: "% Over 2.5",
+        header: "% Más 2.5",
         cell: (info) => (
           <span className="font-mono text-xs text-slate-200 tabular-nums">
-            {formatPct(info.getValue(), 0, info.getValue() <= 1)}
+            {formatPct(info.getValue(), 0, false)}
           </span>
         ),
       }),
       columnHelper.accessor("btts_pct", {
-        header: "% BTTS",
+        header: "% Ambos marcan",
         cell: (info) => (
           <span className="font-mono text-xs text-slate-200 tabular-nums">
-            {formatPct(info.getValue(), 0, info.getValue() <= 1)}
+            {formatPct(info.getValue(), 0, false)}
           </span>
         ),
       }),
       columnHelper.accessor("avg_corners", {
-        header: "Córners",
+        header: "Córners/p",
         cell: (info) => (
           <span className="font-mono text-xs text-slate-300 tabular-nums">
             {info.getValue().toFixed(1)}
@@ -161,7 +174,7 @@ export function TeamsAnalyticsPage() {
         ),
       }),
       columnHelper.accessor("avg_yellow_cards", {
-        header: "Tarj.",
+        header: "Amarillas/p",
         cell: (info) => (
           <span className="font-mono text-xs text-amber-400 tabular-nums">
             {info.getValue().toFixed(1)}
@@ -198,7 +211,9 @@ export function TeamsAnalyticsPage() {
             Analítica de Equipos
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Clasificación, fuerzas de ataque/defensa suavizadas (Shrinkage Bayesiano), tendencias de goles y rating Elo.
+            Clasificación de cada liga, fuerzas de ataque/defensa suavizadas (shrinkage bayesiano),
+            tendencias de goles y Elo calculado con los resultados de esta temporada. Pulsa un
+            equipo para ver sus resultados y próximos partidos.
           </p>
         </div>
 
@@ -216,50 +231,103 @@ export function TeamsAnalyticsPage() {
         </select>
       </div>
 
-      {/* Team Recent Matches Inspector */}
+      {/* Team Matches Inspector */}
       {selectedTeamId !== null && (
-        <div className="rounded-xl border border-cyan-500/30 bg-slate-900/95 p-5 space-y-3">
+        <div className="rounded-xl border border-cyan-500/30 bg-slate-900/95 p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold text-cyan-400">
-              {teamDetail ? `${teamDetail.name} · Últimos Partidos` : "Cargando equipo..."}
+              {teamDetail
+                ? `${teamDetail.name} · ${teamDetail.rank}º en ${teamDetail.league_name} · ${teamDetail.points} pts`
+                : "Cargando equipo..."}
             </h2>
             <button
               type="button"
               onClick={() => setSelectedTeamId(null)}
               className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+              aria-label="Cerrar"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
-          {loadingDetail ? (
-            <div className="text-xs text-slate-400">Cargando partidos recientes...</div>
-          ) : teamDetail && teamDetail.recent_matches.length > 0 ? (
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
-              {teamDetail.recent_matches.slice(0, 6).map((m) => (
-                <Link
-                  key={m.id}
-                  to={`/matches/${m.id}`}
-                  className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 hover:border-cyan-500/40 transition-colors"
-                >
-                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
-                    <span>J{m.matchday}</span>
-                    <span>{formatDateTime(m.kickoff_utc)}</span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-between text-xs font-semibold text-slate-100">
-                    <span className="truncate">
-                      {m.home_team.short_name} vs {m.away_team.short_name}
-                    </span>
-                    <span className="font-mono text-emerald-400 tabular-nums">
-                      {m.home_goals !== null && m.away_goals !== null
-                        ? `${m.home_goals}-${m.away_goals}`
-                        : `λ ${formatOdd(m.lambda_home, 1)}-${formatOdd(m.lambda_away, 1)}`}
-                    </span>
-                  </div>
-                </Link>
-              ))}
-            </div>
+          {loadingDetail || !teamDetail ? (
+            <div className="text-xs text-slate-400">Cargando partidos...</div>
           ) : (
-            <div className="text-xs text-slate-400">Sin partidos recientes registrados.</div>
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Últimos resultados
+                </div>
+                {teamDetail.recent_matches.length === 0 ? (
+                  <div className="text-xs text-slate-500">Todavía no ha jugado partidos de liga.</div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                    {teamDetail.recent_matches.map((m) => {
+                      const result = resultFor(teamDetail.id, m);
+                      return (
+                        <Link
+                          key={m.id}
+                          to={`/matches/${m.id}`}
+                          className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 hover:border-cyan-500/40 transition-colors"
+                        >
+                          <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                            <span>J{m.matchday}</span>
+                            <span>{formatShortDate(m.kickoff_utc)}</span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-xs font-semibold text-slate-100">
+                            <span className="truncate">
+                              {m.home_team.short_name} vs {m.away_team.short_name}
+                            </span>
+                            <span className="flex items-center gap-1.5 font-mono tabular-nums">
+                              {m.home_goals}-{m.away_goals}
+                              {result && (
+                                <span
+                                  className={`rounded border px-1 text-[10px] ${RESULT_CLASSES[result]}`}
+                                >
+                                  {result}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        </Link>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Próximos partidos
+                </div>
+                {teamDetail.upcoming_matches.length === 0 ? (
+                  <div className="text-xs text-slate-500">No hay partidos programados.</div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2">
+                    {teamDetail.upcoming_matches.map((m) => (
+                      <Link
+                        key={m.id}
+                        to={`/matches/${m.id}`}
+                        className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 hover:border-cyan-500/40 transition-colors"
+                      >
+                        <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                          <span>J{m.matchday}</span>
+                          <span>{formatKickoff(m.kickoff_utc)}</span>
+                        </div>
+                        <div className="mt-1 flex items-center justify-between gap-2 text-xs font-semibold text-slate-100">
+                          <span className="truncate">
+                            {m.home_team.short_name} vs {m.away_team.short_name}
+                          </span>
+                          <span className="font-mono text-cyan-400 tabular-nums">
+                            {m.prob_home !== null
+                              ? `1 ${formatPct(m.prob_home, 0)} · X ${formatPct(m.prob_draw, 0)} · 2 ${formatPct(m.prob_away, 0)}`
+                              : `λ ${formatOdd(m.lambda_home, 1)}-${formatOdd(m.lambda_away, 1)}`}
+                          </span>
+                        </div>
+                      </Link>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
           )}
         </div>
       )}

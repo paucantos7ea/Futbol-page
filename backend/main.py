@@ -11,7 +11,6 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.config import settings
 from backend.database import SessionLocal, init_db
-from backend.models import League
 from backend.routers import (
     bot_control,
     matches,
@@ -21,7 +20,7 @@ from backend.routers import (
     value_bets,
 )
 from backend.services.bot_engine import purge_mock_data, start_scheduler, stop_scheduler
-from backend.services.seed_mock import seed_database
+from backend.services.seed_mock import ensure_mock_dataset
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +36,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             removed = purge_mock_data(db)
             if removed:
                 logger.info("Live mode: removed %d mock leagues from the live database.", removed)
-        elif db.query(League).count() == 0:
-            seed_database(db)
+        else:
+            # Builds the demo on first start and rebuilds it when the bundled squads or the
+            # simulation changed, or when its upcoming matches are already in the past.
+            reason = ensure_mock_dataset(db)
+            if reason is not None:
+                logger.info("Demo dataset built (%s).", reason)
     finally:
         db.close()
 

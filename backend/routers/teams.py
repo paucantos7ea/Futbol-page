@@ -13,6 +13,7 @@ from backend.models import League, Match, ModelPrediction, Team, ValueBet
 from backend.routers._helpers import build_match_summary_out
 from backend.schemas import LeagueOut, MatchSummaryOut, TeamAnalyticsOut, TeamDetailOut
 from backend.services.bot_engine import compute_team_strengths, get_settings_dict
+from backend.services.season import in_season, season_team_ids
 
 router = APIRouter(tags=["teams"])
 
@@ -34,6 +35,7 @@ def _compute_team_analytics_rows(
         .filter(
             Match.status == "FINISHED",
             (Match.home_team_id.in_(team_ids)) | (Match.away_team_id.in_(team_ids)),
+            *in_season(Match.kickoff_utc),
         )
         .all()
         if team_ids
@@ -145,9 +147,14 @@ def _compute_team_analytics_rows(
             r.league_id,
             -r.points,
             -((r.gf_home + r.gf_away) - (r.ga_home + r.ga_away)),
+            -(r.gf_home + r.gf_away),
             r.name,
         )
     )
+    rank_in_league: dict[int, int] = defaultdict(int)
+    for row in rows:
+        rank_in_league[row.league_id] += 1
+        row.rank = rank_in_league[row.league_id]
     return rows
 
 
@@ -171,6 +178,9 @@ def list_teams(
         lg_query = lg_query.filter(League.id == league_id)
         team_query = team_query.filter(Team.league_id == league_id)
 
+    playing = season_team_ids()
+    if playing is not None:
+        team_query = team_query.filter(Team.id.in_(playing))
     leagues = lg_query.order_by(League.id.asc()).all()
     teams = team_query.order_by(Team.id.asc()).all()
     if not teams:
@@ -192,26 +202,47 @@ def get_team_detail(
         raise HTTPException(status_code=404, detail="League not found")
 
     cfg = get_settings_dict(db)
-    analytics = _compute_team_analytics_rows(
-        db, [league], [team], n0=cfg["bayesian_prior_n0"]
-    )[0]
+    league_teams = db.query(Team).filter(Team.league_id == team.league_id).all()
+    # The whole league (this season's clubs) is computed so the club's rank is its table
+    # position; a club without fixtures this season is ranked among them all the same.
+    playing = season_team_ids()
+    table_teams = league_teams
+    if playing is not None:
+        playing_ids = set(db.scalars(playing).all())
+        table_teams = [t for t in league_teams if t.id in playing_ids or t.id == team.id]
+    analytics = next(
+        row
+        for row in _compute_team_analytics_rows(
+            db, [league], table_teams, n0=cfg["bayesian_prior_n0"]
+        )
+        if row.id == team.id
+    )
 
-    recent_raw = (
+    involves_team = (Match.home_team_id == team_id) | (Match.away_team_id == team_id)
+    finished_raw = (
         db.query(Match)
-        .filter((Match.home_team_id == team_id) | (Match.away_team_id == team_id))
+        .filter(involves_team, Match.status == "FINISHED", *in_season(Match.kickoff_utc))
         .order_by(Match.kickoff_utc.desc())
         .limit(10)
         .all()
     )
+    upcoming_raw = (
+        db.query(Match)
+        .filter(involves_team, Match.status.in_(("SCHEDULED", "LIVE")))
+        .order_by(Match.kickoff_utc.asc())
+        .limit(5)
+        .all()
+    )
+    recent_raw = finished_raw + upcoming_raw
 
-    all_league_teams = {
-        t.id: t for t in db.query(Team).filter(Team.league_id == team.league_id).all()
-    }
+    all_league_teams = {t.id: t for t in league_teams}
     match_ids = [m.id for m in recent_raw]
+    # Oldest first so the latest prediction of each match wins.
     preds = {
         p.match_id: p
         for p in db.query(ModelPrediction)
         .filter(ModelPrediction.match_id.in_(match_ids))
+        .order_by(ModelPrediction.calculated_at.asc(), ModelPrediction.id.asc())
         .all()
     } if match_ids else {}
     vbs_by_match: dict[int, list[ValueBet]] = defaultdict(list)
@@ -219,8 +250,8 @@ def get_team_detail(
         for vb in db.query(ValueBet).filter(ValueBet.match_id.in_(match_ids)).all():
             vbs_by_match[vb.match_id].append(vb)
 
-    recent_matches: list[MatchSummaryOut] = [
-        build_match_summary_out(
+    def summary(m: Match) -> MatchSummaryOut:
+        return build_match_summary_out(
             match=m,
             league=league,
             home_team=all_league_teams[m.home_team_id],
@@ -228,10 +259,9 @@ def get_team_detail(
             pred=preds.get(m.id),
             match_vbs=vbs_by_match[m.id],
         )
-        for m in recent_raw
-    ]
 
     return TeamDetailOut(
         **analytics.model_dump(),
-        recent_matches=recent_matches,
+        recent_matches=[summary(m) for m in finished_raw],
+        upcoming_matches=[summary(m) for m in upcoming_raw],
     )

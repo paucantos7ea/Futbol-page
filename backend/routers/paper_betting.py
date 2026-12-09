@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
@@ -19,7 +20,7 @@ from backend.core.backtesting_metrics import (
 )
 from backend.core.math_engine import evaluate_value
 from backend.database import get_db
-from backend.models import League, Match, ModelPrediction, PaperBet, Player, Team
+from backend.models import League, Match, ModelPrediction, PaperBet, Player, Team, ValueBet
 from backend.schemas import (
     EquityPointOut,
     MarketPerformanceOut,
@@ -27,7 +28,7 @@ from backend.schemas import (
     PaperBetMetricsOut,
     PaperBetOut,
 )
-from backend.services.bot_engine import get_settings_dict
+from backend.services.bot_engine import PLAYER_PROP_MARKET_STAT, get_settings_dict
 
 router = APIRouter(tags=["paper-betting"])
 
@@ -275,6 +276,50 @@ def list_paper_bets(
     ]
 
 
+MATCH_MARKET_SELECTIONS: dict[str, frozenset[str]] = {
+    "1X2": frozenset({"HOME", "DRAW", "AWAY"}),
+    "BTTS": frozenset({"YES", "NO"}),
+}
+OVER_UNDER = frozenset({"OVER", "UNDER"})
+
+
+def _validate_bet_selection(payload: PaperBetCreate) -> None:
+    """Only accept bets the settlement knows how to grade (else they stay PENDING forever)."""
+    market = payload.market
+    if market in PLAYER_PROP_MARKET_STAT:
+        if payload.player_id is None or payload.line is None or payload.selection not in OVER_UNDER:
+            raise HTTPException(
+                status_code=400,
+                detail="Un player prop necesita jugador, línea y selección OVER o UNDER.",
+            )
+        return
+    if payload.player_id is not None:
+        raise HTTPException(status_code=400, detail=f"El mercado {market} no es de jugador.")
+    if market.startswith("OU_"):
+        try:
+            market_line = float(market.split("_", 1)[1])
+        except ValueError:
+            market_line = math.nan
+        if (
+            not math.isfinite(market_line)
+            or payload.selection not in OVER_UNDER
+            or (payload.line is not None and payload.line != market_line)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Selección {payload.selection} no válida para {market}.",
+            )
+        return
+    allowed = MATCH_MARKET_SELECTIONS.get(market)
+    if allowed is None:
+        raise HTTPException(status_code=400, detail=f"Mercado no soportado: {market}.")
+    if payload.selection not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Selección {payload.selection} no válida para {market}.",
+        )
+
+
 @router.post("/paper-bets", response_model=PaperBetOut, status_code=201)
 def create_paper_bet(
     payload: PaperBetCreate,
@@ -284,6 +329,15 @@ def create_paper_bet(
     match = db.query(Match).filter(Match.id == payload.match_id).first()
     if match is None:
         raise HTTPException(status_code=404, detail=f"Match {payload.match_id} not found")
+    kickoff = match.kickoff_utc
+    if kickoff.tzinfo is None:
+        kickoff = kickoff.replace(tzinfo=timezone.utc)
+    if match.status != "SCHEDULED" or kickoff <= datetime.now(timezone.utc):
+        # A pre-match price can no longer be taken once the match has started.
+        raise HTTPException(
+            status_code=409,
+            detail="El partido ya ha empezado o terminado: solo se apuesta antes del inicio.",
+        )
 
     league = db.query(League).filter(League.id == match.league_id).first()
     home_team = db.query(Team).filter(Team.id == match.home_team_id).first()
@@ -291,11 +345,34 @@ def create_paper_bet(
     if league is None or home_team is None or away_team is None:
         raise HTTPException(status_code=404, detail="Match relations not found")
 
+    _validate_bet_selection(payload)
+
     player: Player | None = None
     if payload.player_id is not None:
         player = db.query(Player).filter(Player.id == payload.player_id).first()
         if player is None:
             raise HTTPException(status_code=404, detail=f"Player {payload.player_id} not found")
+        if player.team_id not in (match.home_team_id, match.away_team_id):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{player.name} no juega en ninguno de los dos equipos de este partido.",
+            )
+
+    # Every bot cycle rebuilds the value bets (and SQLite reuses their ids), so a page loaded
+    # before the last cycle may send an id that is gone or now names another pick: link the
+    # bet only when the id still describes this very selection.
+    value_bet_id: int | None = None
+    if payload.value_bet_id is not None:
+        vb = db.query(ValueBet).filter(ValueBet.id == payload.value_bet_id).first()
+        if (
+            vb is not None
+            and vb.match_id == payload.match_id
+            and vb.player_id == payload.player_id
+            and vb.market == payload.market
+            and vb.selection == payload.selection
+            and vb.line == payload.line
+        ):
+            value_bet_id = vb.id
 
     stake_units = payload.stake_units
     if stake_units is None:
@@ -310,7 +387,7 @@ def create_paper_bet(
         stake_units = raw_stake if raw_stake > 0.0 else 0.5
 
     bet = PaperBet(
-        value_bet_id=payload.value_bet_id,
+        value_bet_id=value_bet_id,
         match_id=payload.match_id,
         player_id=payload.player_id,
         market=payload.market,

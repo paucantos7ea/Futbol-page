@@ -102,6 +102,25 @@ class TestPredictPlayerProp:
         assert abs(res["sample_mean"] - 3.0) < TOL
         assert abs(res["mean_adj"] - 2.0) < TOL
 
+    def test_cameo_guard_ignores_appearances_of_a_few_minutes(self) -> None:
+        # One shot in a 3-minute cameo is not a 30-shots-per-90 player.
+        cameo = [{"shots": 1, "minutes_played": 3}, {"shots": 1, "minutes_played": 25}]
+        res = predict_player_prop(cameo, stat_key="shots", lines=[0.5])
+        assert res["sample_size"] == 1
+        assert abs(res["sample_mean"] - 1.0 * 75.0 / 25.0) < TOL
+        # Only cameos: no projection at all instead of an absurd one.
+        only_cameos = [{"shots": 1, "minutes_played": 3}, {"shots": 2, "minutes_played": 5}]
+        none = predict_player_prop(only_cameos, stat_key="shots", lines=[0.5])
+        assert none["sample_size"] == 0
+        assert none["lines"]["0.5"]["prob_over"] == 0.0
+        # The guard can be switched off.
+        raw = predict_player_prop(only_cameos, stat_key="shots", min_fallback_minutes=0.0)
+        assert raw["sample_size"] == 2
+        with pytest.raises(ValueError):
+            predict_player_prop(cameo, stat_key="shots", min_fallback_minutes=-1.0)
+        with pytest.raises(ValueError):
+            predict_player_prop(cameo, stat_key="shots", min_fallback_minutes=float("nan"))
+
     def test_expected_minutes_and_context_factors(self) -> None:
         records = [
             {"shots": 2, "minutes_played": 60},

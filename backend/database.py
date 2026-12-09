@@ -42,8 +42,39 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+# Columns added after the first release. create_all() never alters an existing table, so
+# databases created by older versions get them through ALTER TABLE ... ADD COLUMN.
+_ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "players": {
+        "jersey": "INTEGER",
+        "nationality": "VARCHAR(60)",
+        "birth_date": "DATE",
+        "availability": "VARCHAR(20) NOT NULL DEFAULT 'available'",
+        "status_note": "VARCHAR(255)",
+        "in_squad": "BOOLEAN NOT NULL DEFAULT 1",
+        "roster_synced_at": "DATETIME",
+    },
+}
+
+
+def migrate_db(bind: Any = None) -> list[str]:
+    """Add missing columns to tables created by older versions. Returns the columns added."""
+    added: list[str] = []
+    with (bind or engine).begin() as conn:
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+            if not existing:
+                continue  # table not created yet: create_all builds it with every column
+            for column, ddl in columns.items():
+                if column not in existing:
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                    added.append(f"{table}.{column}")
+    return added
+
+
 def init_db() -> None:
-    """Create all SQLite tables if they do not yet exist."""
+    """Create all SQLite tables if they do not yet exist and add columns from newer versions."""
     import backend.models  # noqa: F401  # Ensure all ORM models register on Base.metadata
 
     Base.metadata.create_all(bind=engine)
+    migrate_db()

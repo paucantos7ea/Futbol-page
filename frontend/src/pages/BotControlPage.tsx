@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -20,8 +20,13 @@ import {
   updateBotSettings,
 } from "../api/client";
 import { KpiCard } from "../components/common/KpiCard";
-import type { ApiQuotaOut, BotSettingsUpdate, BotStatusOut } from "../types";
-import { formatDateTime } from "../utils/format";
+import type { ApiQuotaOut, BotSettingsUpdate, BotStatusOut, MockDatasetOut } from "../types";
+import {
+  formatCalendarDate,
+  formatDateTime,
+  formatSeason,
+  formatStatsProvider,
+} from "../utils/format";
 
 const PROVIDER_LABELS: Record<string, { title: string; windowLabel: string }> = {
   espn: { title: "ESPN (pública, sin clave)", windowLabel: "Tope de cortesía (2000 req/día)" },
@@ -33,30 +38,25 @@ const PROVIDER_LABELS: Record<string, { title: string; windowLabel: string }> = 
   },
 };
 
-const STATS_PROVIDER_NAMES: Record<string, string> = {
-  espn: "ESPN",
-  api_football: "API-Football",
-  goal_api: "GOAL API",
+const MESSAGE_TONE_CLASSES: Record<"error" | "warning" | "note", string> = {
+  error: "border-rose-500/40 bg-rose-500/10 text-rose-300",
+  warning: "border-amber-500/40 bg-amber-500/10 text-amber-200",
+  note: "border-slate-700 bg-slate-950/70 text-slate-300",
 };
 
-function MessageList({ items, tone }: { items: string[]; tone: "error" | "note" }) {
+function MessageList({ items, tone }: { items: string[]; tone: "error" | "warning" | "note" }) {
   if (items.length === 0) return null;
-  const isError = tone === "error";
   return (
     <ul className="space-y-1.5">
       {items.map((text) => (
         <li
           key={text}
-          className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
-            isError
-              ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
-              : "border-slate-700 bg-slate-950/70 text-slate-300"
-          }`}
+          className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${MESSAGE_TONE_CLASSES[tone]}`}
         >
-          {isError ? (
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          ) : (
+          {tone === "note" ? (
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-400" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           )}
           <span>{text}</span>
         </li>
@@ -76,7 +76,7 @@ function SyncStat({ label, value }: { label: string; value: string | number }) {
 
 function LiveSyncPanel({ status }: { status: BotStatusOut }) {
   const sync = status.live_sync;
-  const providerName = STATS_PROVIDER_NAMES[status.stats_provider] ?? status.stats_provider;
+  const providerName = formatStatsProvider(status.stats_provider);
   return (
     <div className="rounded-xl border border-amber-500/30 bg-slate-900/90 p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -103,6 +103,7 @@ function LiveSyncPanel({ status }: { status: BotStatusOut }) {
             <SyncStat label="Partidos actualizados" value={sync.stats.matches_updated} />
             <SyncStat label="Fichas con stats" value={sync.stats.match_details_fetched} />
             <SyncStat label="Pendientes de stats" value={sync.stats.pending_match_details} />
+            <SyncStat label="Plantillas sincronizadas" value={sync.stats.rosters_synced} />
             <SyncStat label="Cuotas guardadas" value={sync.odds.snapshots_inserted} />
             <SyncStat label="Cuotas de props" value={sync.odds.prop_snapshots_inserted} />
             <SyncStat label="Créditos gastados" value={sync.odds.credits_spent} />
@@ -122,6 +123,49 @@ function LiveSyncPanel({ status }: { status: BotStatusOut }) {
           tone="note"
         />
       )}
+    </div>
+  );
+}
+
+function DemoPanel({ dataset, liveHint }: { dataset: MockDatasetOut | null; liveHint: string }) {
+  return (
+    <div className="rounded-xl border border-cyan-500/30 bg-slate-900/90 p-5 space-y-3">
+      <div>
+        <h2 className="flex items-center gap-2 text-base font-bold text-slate-100">
+          <Database className="h-4 w-4 text-cyan-300" />
+          Modo demo · datos simulados
+        </h2>
+        <p className="mt-1 text-xs text-slate-400">
+          Clubes, plantillas, dorsales, edades y lesiones reales de ESPN
+          {dataset
+            ? ` (temporada ${formatSeason(dataset.season)}, plantillas a ${formatCalendarDate(dataset.squads_as_of)})`
+            : ""}
+          . Los resultados, las estadísticas de cada partido y las cuotas son simulados (seed=42):
+          un jugador sin minutos reales, como un lesionado de larga duración, no tiene partidos.
+        </p>
+      </div>
+      {dataset && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+          <SyncStat label="Versión de la demo" value={dataset.version} />
+          <SyncStat label="Temporada" value={formatSeason(dataset.season)} />
+          <SyncStat label="Generada" value={formatDateTime(dataset.seeded_at)} />
+        </div>
+      )}
+      {dataset?.backup_path && (
+        <MessageList
+          items={[
+            `Esta base tenía datos que no eran de la demo (por ejemplo, de un modo live antiguo). Antes de regenerarla se guardó una copia en ${dataset.backup_path}.`,
+          ]}
+          tone="warning"
+        />
+      )}
+      <MessageList
+        items={[
+          "La demo se regenera sola cuando empieza su primer partido programado o cambia la versión; las paper bets manuales de la demo se pierden al regenerarla (tus parámetros se mantienen).",
+          liveHint,
+        ]}
+        tone="note"
+      />
     </div>
   );
 }
@@ -233,19 +277,28 @@ export function BotControlPage() {
     }
   }, [settings]);
 
+  // One timer for the feedback banner: a new message restarts it instead of being hidden early
+  // by the previous message's timer, and nothing fires after the page unmounts.
+  const feedbackTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (feedbackTimer.current !== null) window.clearTimeout(feedbackTimer.current);
+    },
+    []
+  );
+
   const showMessage = (type: "ok" | "err", text: string) => {
     setFeedback({ type, text });
-    window.setTimeout(() => setFeedback(null), 5000);
+    if (feedbackTimer.current !== null) window.clearTimeout(feedbackTimer.current);
+    feedbackTimer.current = window.setTimeout(() => {
+      feedbackTimer.current = null;
+      setFeedback(null);
+    }, 5000);
   };
 
+  // Every cached page (players, match details, teams...) may change after a run or a reset.
   const invalidateAllQuant = () => {
-    queryClient.invalidateQueries({ queryKey: ["bot-status"] });
-    queryClient.invalidateQueries({ queryKey: ["bot-settings"] });
-    queryClient.invalidateQueries({ queryKey: ["value-bets"] });
-    queryClient.invalidateQueries({ queryKey: ["matches"] });
-    queryClient.invalidateQueries({ queryKey: ["teams"] });
-    queryClient.invalidateQueries({ queryKey: ["paper-bets"] });
-    queryClient.invalidateQueries({ queryKey: ["paper-bet-metrics"] });
+    queryClient.invalidateQueries();
   };
 
   const runNowMutation = useMutation({
@@ -266,7 +319,7 @@ export function BotControlPage() {
       invalidateAllQuant();
       showMessage(
         "ok",
-        `Datos Mock reseteados determinísticamente (seed=42). ${res.active_value_bets} Value Bets activos.`
+        `Demo regenerada (seed=42) con parámetros por defecto: plantillas reales y partidos simulados. ${res.active_value_bets} value bets activos.`
       );
     },
     onError: (err: Error) => showMessage("err", err.message),
@@ -292,7 +345,7 @@ export function BotControlPage() {
   const isLive = status?.data_mode === "live";
   const liveHint =
     "Para usar datos reales: pon DATA_MODE=live en .env y reinicia el backend. " +
-    "Los datos live se guardan en otra base de datos (football_quant_live.db), así que no se mezclan con los mock.";
+    "Los datos live se guardan en otra base de datos (football_quant_live.db), así que no se mezclan con los de la demo.";
 
   return (
     <div className="space-y-6">
@@ -314,7 +367,7 @@ export function BotControlPage() {
               : "border-cyan-500/40 bg-cyan-500/15 text-cyan-300"
           }`}
         >
-          MODO: {isLive ? "LIVE API" : "MOCK LOCAL"}
+          MODO: {isLive ? "LIVE · DATOS REALES" : "DEMO · DATOS SIMULADOS"}
         </span>
       </div>
 
@@ -326,7 +379,11 @@ export function BotControlPage() {
               : "border-rose-500/40 bg-rose-500/10 text-rose-300"
           }`}
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          {feedback.type === "ok" ? (
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+          )}
           {feedback.text}
         </div>
       )}
@@ -381,21 +438,23 @@ export function BotControlPage() {
         <button
           type="button"
           disabled={resetMockMutation.isPending || isLive}
-          title={isLive ? "Solo disponible con DATA_MODE=mock" : undefined}
+          title={
+            isLive
+              ? "Solo disponible con DATA_MODE=mock"
+              : "Borra la demo (paper bets incluidas) y la vuelve a generar con los parámetros por defecto"
+          }
           onClick={() => resetMockMutation.mutate()}
           className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 text-sm font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-50 transition-colors"
         >
           <RotateCcw className="h-4 w-4" />
-          {resetMockMutation.isPending
-            ? "Reseteando SQLite..."
-            : "Resetear Datos Mock"}
+          {resetMockMutation.isPending ? "Regenerando demo..." : "Regenerar demo"}
         </button>
       </div>
 
       {isLive && status ? (
         <LiveSyncPanel status={status} />
       ) : (
-        <MessageList items={[liveHint]} tone="note" />
+        <DemoPanel dataset={status?.mock_dataset ?? null} liveHint={liveHint} />
       )}
 
       {/* Quotas + Settings Form */}

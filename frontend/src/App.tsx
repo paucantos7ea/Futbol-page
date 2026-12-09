@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { DataModeBanner } from "./components/layout/DataModeBanner";
 import { Sidebar } from "./components/layout/Sidebar";
 
 // Each page is its own chunk: the first load only downloads the page being opened.
@@ -52,6 +53,7 @@ export function App() {
           <Sidebar />
           <main className="lg:pl-64 min-h-screen">
             <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8">
+              <DataModeBanner />
               <Suspense fallback={<PageFallback />}>
                 <Routes>
                   <Route path="/" element={<ValueRadarPage />} />

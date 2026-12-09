@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 TTL_LEAGUES_SQUADS = 7 * 86400
 TTL_MATCHES_STATS = 12 * 3600
 TTL_ODDS = 6 * 3600
+# Club rosters (shirt numbers, ages, injuries, transfers): once a day.
+TTL_ROSTERS = 24 * 3600
 
 QUOTA_LIMITS: dict[str, tuple[str, int]] = {
     "api_football": ("daily", 95),
@@ -218,6 +220,31 @@ def log_api_call(
     )
     db.add(entry)
     db.commit()
+
+
+def expire_cached_call(
+    db: Session,
+    provider: str,
+    endpoint: str,
+    params: dict[str, Any] | None,
+) -> int:
+    """Make a cached answer stale so the next cycle requests it again (its data failed to
+    ingest). Spent quota is unaffected. Returns how many cache entries were expired."""
+    now = datetime.now(timezone.utc)
+    entries = (
+        db.query(ApiCacheLog)
+        .filter(
+            ApiCacheLog.provider == provider,
+            ApiCacheLog.endpoint == endpoint,
+            ApiCacheLog.params_hash == compute_params_hash(params),
+            ApiCacheLog.expires_at > now,
+        )
+        .all()
+    )
+    for entry in entries:
+        entry.expires_at = now
+    db.commit()
+    return len(entries)
 
 
 def get_quota_usage(db: Session) -> list[dict[str, Any]]:

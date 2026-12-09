@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.core.player_props_engine import (
@@ -20,9 +23,20 @@ from backend.schemas import (
     PlayerDetailOut,
     PlayerHitRatesOut,
     PlayerModelOut,
+    PlayerNextMatchOut,
     PlayerPropMatchLog,
+    PlayerSeasonTotalsOut,
 )
-from backend.services.bot_engine import compute_player_prop_factors, compute_team_strengths, get_settings_dict
+from backend.services.bot_engine import (
+    MODEL_HISTORY_MATCHES,
+    compute_player_prop_factors,
+    compute_team_strengths,
+    expected_minutes_from_records,
+    get_settings_dict,
+    player_stat_record,
+    player_stat_value,
+)
+from backend.services.season import in_season, season_bounds, season_team_ids
 
 router = APIRouter(tags=["players"])
 
@@ -36,6 +50,16 @@ ALLOWED_PROP_METRICS: set[str] = {
     "passes_completed",
     "tackles",
 }
+
+POSITION_ORDER = {"GK": 0, "DEF": 1, "MID": 2, "FWD": 3}
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _finite_or_none(value: float) -> float | None:
+    return value if math.isfinite(value) else None
 
 
 def _build_player_detail(
@@ -64,59 +88,78 @@ def _build_player_detail(
     if league is None:
         raise HTTPException(status_code=404, detail="League not found")
 
+    # Only matches he actually played: an unused substitute is not a "miss" (props are void).
     rows = (
         db.query(PlayerMatchStat, Match)
         .join(Match, PlayerMatchStat.match_id == Match.id)
         .filter(
             PlayerMatchStat.player_id == player.id,
+            PlayerMatchStat.minutes_played > 0,
             Match.status == "FINISHED",
         )
         .order_by(Match.kickoff_utc.desc(), PlayerMatchStat.id.desc())
-        .limit(max(20, window))
         .all()
     )
 
-    opp_ids = {
-        (m.away_team_id if st.is_home else m.home_team_id)
-        for st, m in rows
-    }
-    opp_names = (
-        {t.id: t.name for t in db.query(Team).filter(Team.id.in_(list(opp_ids))).all()}
+    opp_ids = {(m.away_team_id if st.is_home else m.home_team_id) for st, m in rows}
+    opponents = (
+        {t.id: t for t in db.query(Team).filter(Team.id.in_(list(opp_ids))).all()}
         if opp_ids
         else {}
     )
 
     records: list[dict[str, Any]] = []
     match_logs: list[PlayerPropMatchLog] = []
+    season = PlayerSeasonTotalsOut()
+    bounds = season_bounds()
     for idx, (st, m) in enumerate(rows):
         opp_id = m.away_team_id if st.is_home else m.home_team_id
-        stat_val = int(getattr(st, metric))
-        records.append(
-            {
-                "match_id": m.id,
-                "kickoff_utc": m.kickoff_utc,
-                "is_home": st.is_home,
-                "minutes_played": st.minutes_played,
-                metric: stat_val,
-            }
-        )
+        # Same value a bet settles on (cards count yellow + red).
+        stat_val = player_stat_value(st, metric)
+        # Season totals count this season only; the form history may reach back further.
+        if bounds is None or bounds[0] <= _as_utc(m.kickoff_utc) < bounds[1]:
+            season.apps += 1
+            season.minutes += int(st.minutes_played)
+            season.goals += int(st.goals)
+            season.assists += int(st.assists)
+            season.shots += int(st.shots)
+            season.shots_on_target += int(st.shots_on_target)
+            season.yellow_cards += int(st.yellow_cards)
+            season.red_cards += int(st.red_cards)
+        records.append(player_stat_record(st, m.kickoff_utc))
         if idx < window:
+            opponent = opponents.get(opp_id)
             match_logs.append(
                 PlayerPropMatchLog(
                     match_id=m.id,
                     kickoff_utc=m.kickoff_utc,
-                    opponent_name=opp_names.get(opp_id, "Opponent"),
+                    opponent_name=opponent.name if opponent else "Rival",
+                    opponent_short_name=opponent.short_name if opponent else "",
                     is_home=st.is_home,
                     minutes_played=st.minutes_played,
                     value=stat_val,
+                    team_goals=m.home_goals if st.is_home else m.away_goals,
+                    opponent_goals=m.away_goals if st.is_home else m.home_goals,
                 )
             )
+    season.team_matches = int(
+        db.query(func.count(Match.id))
+        .filter(
+            Match.status == "FINISHED",
+            (Match.home_team_id == team.id) | (Match.away_team_id == team.id),
+            *in_season(Match.kickoff_utc),
+        )
+        .scalar()
+        or 0
+    )
 
     cfg = get_settings_dict(db)
+    now = datetime.now(timezone.utc)
     next_match = (
         db.query(Match)
         .filter(
             Match.status == "SCHEDULED",
+            Match.kickoff_utc > now,
             (Match.home_team_id == team.id) | (Match.away_team_id == team.id),
         )
         .order_by(Match.kickoff_utc.asc())
@@ -124,14 +167,26 @@ def _build_player_detail(
     )
     opp_factor = 1.0
     venue_factor = 1.0
+    next_match_out: PlayerNextMatchOut | None = None
     if next_match is not None:
         strengths = compute_team_strengths(db, league.id, n0=cfg["bayesian_prior_n0"])
         opp_factor, venue_factor = compute_player_prop_factors(
             next_match, player, metric, strengths
         )
+        is_home = next_match.home_team_id == team.id
+        opponent = db.get(Team, next_match.away_team_id if is_home else next_match.home_team_id)
+        next_match_out = PlayerNextMatchOut(
+            match_id=next_match.id,
+            kickoff_utc=next_match.kickoff_utc,
+            opponent_name=opponent.name if opponent else "Rival",
+            opponent_short_name=opponent.short_name if opponent else "",
+            is_home=is_home,
+        )
 
-    # Use up to `window` records for model projection (minimum 20 if window > 20)
-    model_records = records[: max(1, window)]
+    # Same projection as the radar: last 20 matches played, scaled to the minutes he usually
+    # plays. The window only changes the chart and the match log.
+    model_records = records[:MODEL_HISTORY_MATCHES]
+    expected_minutes = expected_minutes_from_records(model_records)
     prop_out = predict_player_prop(
         match_records=model_records,
         stat_key=metric,
@@ -139,11 +194,13 @@ def _build_player_detail(
         opponent_factor=opp_factor,
         venue_factor=venue_factor,
         prior_n0=cfg["bayesian_prior_n0"],
+        expected_minutes=expected_minutes,
     )
     line_res = prop_out["lines"][str(float(line))]
 
+    # Every match played, so "L20 local" really covers his last 20 home games.
     hit_raw = compute_empirical_hit_rates(
-        match_records=records[:20],
+        match_records=records,
         stat_key=metric,
         line=line,
     )
@@ -170,10 +227,12 @@ def _build_player_detail(
         variance_adj=prop_out["variance_adj"],
         distribution_used=prop_out["distribution_used"],
         prob_over=line_res["prob_over"],
-        fair_odd_over=line_res["fair_odd_over"],
+        fair_odd_over=_finite_or_none(line_res["fair_odd_over"]),
         prob_under=line_res["prob_under"],
-        fair_odd_under=line_res["fair_odd_under"],
+        fair_odd_under=_finite_or_none(line_res["fair_odd_under"]),
         hit_rates=hit_rates,
+        model_matches=len(model_records),
+        expected_minutes=expected_minutes,
     )
 
     return PlayerDetailOut(
@@ -182,8 +241,14 @@ def _build_player_detail(
         position=player.position,
         age=player.age,
         photo_url=player.photo_url,
+        jersey=player.jersey,
+        nationality=player.nationality,
+        availability=player.availability,
+        status_note=player.status_note,
+        in_squad=player.in_squad,
         team_id=team.id,
         team_name=team.name,
+        team_short_name=team.short_name,
         league_id=league.id,
         league_name=league.name,
         metric=metric,
@@ -191,6 +256,8 @@ def _build_player_detail(
         window=window,
         match_logs=match_logs,
         model=model_out,
+        season=season,
+        next_match=next_match_out,
     )
 
 
@@ -200,10 +267,13 @@ def list_players(
     team_id: int | None = Query(default=None),
     position: str | None = Query(default=None),
     search: str | None = Query(default=None),
+    include_inactive: bool = Query(
+        default=False, description="Include players no longer in their club's squad."
+    ),
     db: Session = Depends(get_db),
 ) -> list[PlayerBasicOut]:
-    """List football squad players filtered by league, team, position, or name search."""
-    query = db.query(Player).join(Team, Player.team_id == Team.id)
+    """List squad players (club, shirt number, availability, league apps and minutes)."""
+    query = db.query(Player, Team).join(Team, Player.team_id == Team.id)
     if league_id is not None:
         query = query.filter(Team.league_id == league_id)
     if team_id is not None:
@@ -212,9 +282,57 @@ def list_players(
         query = query.filter(Player.position == position.upper())
     if search:
         query = query.filter(Player.name.ilike(f"%{search.strip()}%"))
+    if not include_inactive:
+        query = query.filter(Player.in_squad.is_(True))
+    playing = season_team_ids()
+    if playing is not None:
+        query = query.filter(Player.team_id.in_(playing))
+    rows = query.all()
 
-    players = query.order_by(Player.team_id.asc(), Player.id.asc()).all()
-    return [PlayerBasicOut.model_validate(p) for p in players]
+    usage: dict[int, tuple[int, int]] = {}
+    player_ids = [p.id for p, _ in rows]
+    for chunk_start in range(0, len(player_ids), 900):
+        chunk = player_ids[chunk_start : chunk_start + 900]
+        for pid, apps, minutes in (
+            db.query(
+                PlayerMatchStat.player_id,
+                func.count(PlayerMatchStat.id),
+                func.coalesce(func.sum(PlayerMatchStat.minutes_played), 0),
+            )
+            .join(Match, PlayerMatchStat.match_id == Match.id)
+            .filter(
+                PlayerMatchStat.player_id.in_(chunk),
+                PlayerMatchStat.minutes_played > 0,
+                Match.status == "FINISHED",
+                *in_season(Match.kickoff_utc),
+            )
+            .group_by(PlayerMatchStat.player_id)
+            .all()
+        ):
+            usage[int(pid)] = (int(apps), int(minutes))
+
+    rows.sort(
+        key=lambda pt: (
+            pt[1].name,
+            POSITION_ORDER.get(pt[0].position, 9),
+            pt[0].jersey if pt[0].jersey is not None else 999,
+            pt[0].name,
+        )
+    )
+    out: list[PlayerBasicOut] = []
+    for p, t in rows:
+        apps, minutes = usage.get(p.id, (0, 0))
+        out.append(
+            PlayerBasicOut.model_validate(p).model_copy(
+                update={
+                    "team_name": t.name,
+                    "team_short_name": t.short_name,
+                    "apps": apps,
+                    "minutes": minutes,
+                }
+            )
+        )
+    return out
 
 
 # Static route MUST be registered before /{player_id}

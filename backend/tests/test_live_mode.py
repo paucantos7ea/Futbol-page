@@ -34,9 +34,17 @@ from backend.models import (
     Team,
 )
 from backend.routers import bot_control
-from backend.services.api_clients.espn_client import EspnClient, estimate_minutes_played
+from backend.services.api_clients.espn_client import (
+    EspnClient,
+    estimate_minutes_played,
+    parse_availability,
+)
 from backend.services.api_clients.football_stats_client import FootballStatsClient
-from backend.services.api_clients.ingest_utils import SyncReport, team_name_similarity
+from backend.services.api_clients.ingest_utils import (
+    SyncReport,
+    normalize_name,
+    team_name_similarity,
+)
 from backend.services.api_clients.odds_api_client import (
     OddsApiClient,
     OddsSyncReport,
@@ -253,14 +261,45 @@ def _in_range(event: dict[str, Any], dates: str) -> bool:
     return start <= kickoff <= end
 
 
+def _roster_athlete(
+    athlete_id: str,
+    name: str,
+    pos: str = "Forward",
+    abbr: str = "F",
+    jersey: str = "9",
+    age: int = 25,
+    injuries: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Shape of an ESPN /teams/{id}/roster athlete (flat list, December 2026)."""
+    return {
+        "id": athlete_id,
+        "fullName": name,
+        "displayName": name,
+        "age": age,
+        "dateOfBirth": f"{2026 - age}-03-09T08:00Z",
+        "citizenship": "Spain",
+        "flag": {"alt": "Spain"},
+        "jersey": jersey,
+        "position": {"id": "19", "name": pos, "displayName": pos, "abbreviation": abbr, "leaf": False},
+        "injuries": injuries or [],
+        "status": {"id": "1", "name": "Active", "type": "active", "abbreviation": "Active"},
+    }
+
+
 def make_espn_transport(
-    calls: list[str], status_code: int = 200, reject_ranges: bool = False
+    calls: list[str],
+    status_code: int = 200,
+    reject_ranges: bool = False,
+    rosters: dict[str, list[dict[str, Any]]] | None = None,
 ) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
         if status_code != 200:
             return httpx.Response(status_code, json={"message": "forbidden"})
         parts = request.url.path.split("/")
+        if parts[-1] == "roster":
+            athletes = (rosters or {}).get(parts[-2], [])
+            return httpx.Response(200, json={"timestamp": _iso(NOW), "status": "success", "athletes": athletes})
         slug, kind = parts[-2], parts[-1]
         events = ESPN_FIXTURES.get(slug, [])
         if kind == "scoreboard":
@@ -313,6 +352,11 @@ def test_env_data_mode_wins_over_stored_setting(db: Session, monkeypatch: pytest
 
 
 def test_team_name_matching_across_providers() -> None:
+    assert team_name_similarity("Deportivo de La Coruña", "Deportivo La Coruna") == 1.0
+    assert team_name_similarity("Real Racing Club", "Racing Santander") == 1.0
+    assert team_name_similarity("Málaga CF", "Malaga") == 1.0
+    assert team_name_similarity("Hull City", "Hull") == 1.0
+    assert team_name_similarity("Sunderland AFC", "Sunderland") == 1.0
     assert team_name_similarity("Athletic Club", "Athletic Bilbao") == 1.0
     assert team_name_similarity("Atlético Madrid", "Atletico Madrid") == 1.0
     assert team_name_similarity("Brighton & Hove Albion", "Brighton and Hove Albion") == 1.0
@@ -381,6 +425,90 @@ def test_espn_sync_ingests_fixtures_box_scores_and_player_stats(db: Session) -> 
         client.sync(db, second)
     assert calls == []
     assert db.query(Match).count() == 5
+
+
+def _madrid_roster() -> list[dict[str, Any]]:
+    squad = [_roster_athlete(f"rm{i}", f"Madrid Player {i}", jersey=str(i + 1)) for i in range(10)]
+    squad.append(_roster_athlete("rm-keeper", "Madrid Keeper", "Goalkeeper", "G", jersey="1", age=34))
+    squad.append(
+        _roster_athlete(
+            "rm-injured",
+            "Rodrygo",
+            jersey="11",
+            injuries=[{"status": "Out", "date": "2026-03-03T00:00Z", "details": {"type": "Knee", "returnDate": "2027-01-20"}}],
+        )
+    )
+    squad.append(
+        _roster_athlete("rm-doubt", "Doubtful Player", jersey="5", injuries=[{"status": "Day-To-Day"}])
+    )
+    return squad
+
+
+def test_espn_roster_sync_stores_squads_injuries_and_departures(db: Session) -> None:
+    calls: list[str] = []
+    first = SyncReport(provider="espn")
+    with EspnClient(transport=make_espn_transport(calls, rosters={"86": _madrid_roster()}), request_delay_seconds=0) as client:
+        client.sync(db, first)
+    assert first.errors == []
+    assert first.rosters_synced == 1  # the other clubs answered with an empty roster
+
+    madrid = db.query(Team).filter(Team.external_id == "espn:86").one()
+    rodrygo = db.query(Player).filter(Player.external_id == "espn:rm-injured").one()
+    assert rodrygo.team_id == madrid.id
+    assert rodrygo.availability == "injured"
+    assert "Knee" in (rodrygo.status_note or "") and "2027-01-20" in (rodrygo.status_note or "")
+    assert (rodrygo.jersey, rodrygo.age, rodrygo.nationality) == (11, 25, "Spain")
+    assert rodrygo.birth_date == date(2001, 3, 9)
+    keeper = db.query(Player).filter(Player.external_id == "espn:rm-keeper").one()
+    assert keeper.position == "GK" and keeper.availability == "available"
+    assert db.query(Player).filter(Player.external_id == "espn:rm-doubt").one().availability == "doubtful"
+
+    # Madrid's box-score players are not in its synced roster: they are flagged as gone.
+    box_player = db.query(Player).filter(Player.external_id == "espn:p9002-4").one()
+    assert box_player.team_id == madrid.id and box_player.in_squad is False
+
+    # A transfer: next day, a Madrid player shows up in Betis' roster and leaves Madrid's.
+    db.query(ApiCacheLog).delete()
+    db.commit()
+    moved_roster = [a for a in _madrid_roster() if a["id"] != "rm3"]
+    betis_roster = [_roster_athlete("rm3", "Madrid Player 3", jersey="22")]
+    second = SyncReport(provider="espn")
+    with EspnClient(
+        transport=make_espn_transport([], rosters={"86": moved_roster, "244": betis_roster}),
+        request_delay_seconds=0,
+    ) as client:
+        client.sync(db, second)
+    betis = db.query(Team).filter(Team.external_id == "espn:244").one()
+    moved = db.query(Player).filter(Player.external_id == "espn:rm3").one()
+    assert moved.team_id == betis.id and moved.in_squad is True and moved.jersey == 22
+
+
+def test_old_box_scores_never_move_a_player_back_to_his_former_club(db: Session) -> None:
+    from backend.services.api_clients.ingest_utils import upsert_box_score_player
+
+    league, matches = _league_with_history(db, rounds=2)
+    old_match, new_match = matches[0], matches[-1]
+    assert old_match.kickoff_utc < new_match.kickoff_utc
+    player = upsert_box_score_player(db, "espn:mover", new_match.home_team_id, "Mover", "FWD", new_match.kickoff_utc)
+    db.add(PlayerMatchStat(match_id=new_match.id, player_id=player.id, team_id=new_match.home_team_id,
+                           is_home=True, minutes_played=90))
+    db.commit()
+    # Re-reading an older match where he played for another club keeps his current club.
+    other_team = old_match.away_team_id if old_match.away_team_id != new_match.home_team_id else old_match.home_team_id
+    upsert_box_score_player(db, "espn:mover", other_team, "Mover", "FWD", old_match.kickoff_utc)
+    assert player.team_id == new_match.home_team_id
+    # A newer match does move him.
+    later = new_match.kickoff_utc + timedelta(days=7)
+    upsert_box_score_player(db, "espn:mover", other_team, "Mover", "FWD", later)
+    assert player.team_id == other_team
+
+
+def test_espn_injury_status_mapping() -> None:
+    assert parse_availability({"injuries": []}) == ("available", None)
+    assert parse_availability({"injuries": [{"status": "Out"}]})[0] == "injured"
+    assert parse_availability({"injuries": [{"type": {"description": "day-to-day"}}]})[0] == "doubtful"
+    assert parse_availability({"injuries": [{"status": "Suspension"}]})[0] == "suspended"
+    assert parse_availability({"status": {"type": "injured"}})[0] == "injured"
 
 
 def test_espn_detail_budget_prioritises_recent_matches(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -662,6 +790,80 @@ def test_player_name_matching() -> None:
     assert match_player_by_name("Llorente", players) is None  # ambiguous
 
 
+def test_player_name_matching_handles_suffixes_letters_and_compound_names() -> None:
+    players = [
+        Player(name="Vinícius Júnior", position="FWD", age=0, team_id=2, in_squad=True),
+        Player(name="Martin Ødegaard", position="MID", age=0, team_id=3, in_squad=True),
+        Player(name="Fermín López", position="MID", age=0, team_id=1, in_squad=True),
+        Player(name="Rasmus Højlund", position="FWD", age=0, team_id=4, in_squad=True),
+        Player(name="Old Striker", position="FWD", age=0, team_id=1, in_squad=False),
+        Player(name="Old Striker", position="FWD", age=0, team_id=1, in_squad=True),
+    ]
+    assert normalize_name("Martin Ødegaard") == "martin odegaard"
+    assert match_player_by_name("Vinicius Jr.", players).name == "Vinícius Júnior"
+    assert match_player_by_name("Martin Odegaard", players).name == "Martin Ødegaard"
+    assert match_player_by_name("Rasmus Hojlund", players).name == "Rasmus Højlund"
+    assert match_player_by_name("Fermin Lopez Marin", players).name == "Fermín López"
+    # Current squad member wins over a namesake who left the club.
+    assert match_player_by_name("Old Striker", players).in_squad is True
+
+
+def test_player_name_matching_never_decides_on_a_surname_alone() -> None:
+    players = [
+        Player(name="Ferran Torres", position="FWD", age=0, team_id=1, in_squad=True),
+        Player(name="Reece James", position="DEF", age=0, team_id=2, in_squad=True),
+        Player(name="Ángel Correa", position="FWD", age=0, team_id=3, in_squad=True),
+        Player(name="Fran García", position="DEF", age=0, team_id=4, in_squad=True),
+        Player(name="Eric García", position="DEF", age=0, team_id=4, in_squad=False),
+        Player(name="Kylian Mbappé", position="FWD", age=0, team_id=4, in_squad=True),
+        Player(name="Dani Carvajal", position="DEF", age=0, team_id=4, in_squad=True),
+    ]
+    # Another player with the same surname is not him.
+    assert match_player_by_name("Pau Torres", players) is None
+    assert match_player_by_name("Daniel James", players) is None
+    assert match_player_by_name("Joaquin Correa", players) is None
+    # An exact name beats a loose match with a current team-mate, even for a player who left.
+    found = match_player_by_name("Eric Garcia", players)
+    assert found is not None and found.name == "Eric García" and found.in_squad is False
+    # One-word names and first initial + surname still work.
+    assert match_player_by_name("Mbappe", players).name == "Kylian Mbappé"
+    assert match_player_by_name("Daniel Carvajal", players).name == "Dani Carvajal"
+
+
+def test_partial_rosters_never_exile_box_score_players(db: Session) -> None:
+    from backend.services.api_clients.ingest_utils import (
+        ROSTER_MIN_ATHLETES,
+        upsert_box_score_player,
+    )
+
+    league, matches = _league_with_history(db, rounds=2)
+    match = matches[-1]
+    team_id = match.home_team_id
+    synced_after = match.kickoff_utc + timedelta(days=1)
+
+    # Only 3 players came back from the club's roster after the match: a partial answer.
+    for i in range(3):
+        db.add(Player(external_id=f"espn:partial{i}", team_id=team_id, name=f"Listed {i}",
+                      position="MID", age=25, in_squad=True, roster_synced_at=synced_after))
+    db.commit()
+    newcomer = upsert_box_score_player(db, "espn:box1", team_id, "Box Player", "FWD", match.kickoff_utc)
+    assert newcomer.in_squad is True
+
+    # A full roster after the match without him: he has left the club.
+    for i in range(ROSTER_MIN_ATHLETES):
+        db.add(Player(external_id=f"espn:full{i}", team_id=team_id, name=f"Full {i}",
+                      position="MID", age=25, in_squad=True, roster_synced_at=synced_after))
+    db.commit()
+    gone = upsert_box_score_player(db, "espn:box2", team_id, "Gone Player", "FWD", match.kickoff_utc)
+    assert gone.in_squad is False
+    # Re-reading the same box score does not bring him back...
+    upsert_box_score_player(db, "espn:box2", team_id, "Gone Player", "FWD", match.kickoff_utc)
+    assert gone.in_squad is False
+    # ...but playing for the club after that roster does.
+    upsert_box_score_player(db, "espn:box2", team_id, "Gone Player", "FWD", synced_after + timedelta(days=3))
+    assert gone.in_squad is True
+
+
 def test_monthly_odds_quota_is_paced(db: Session) -> None:
     assert paced_allowance(480, datetime(2026, 12, 1, tzinfo=timezone.utc)) == 15
     assert paced_allowance(480, datetime(2026, 12, 31, tzinfo=timezone.utc)) == 480
@@ -737,9 +939,11 @@ def test_finished_match_predictions_use_only_pre_kickoff_data(db: Session) -> No
 def test_player_prop_bets_wait_for_stats_before_settling(db: Session) -> None:
     league, matches = _league_with_history(db, rounds=1)
     match = matches[0]
+    match.kickoff_utc = NOW - timedelta(hours=3)  # final whistle just now
     player = Player(external_id="espn:pp", team_id=match.home_team_id, name="Shooter", position="FWD", age=0)
     other = Player(external_id="espn:po", team_id=match.away_team_id, name="Other", position="FWD", age=0)
-    db.add_all([player, other])
+    away_starter = Player(external_id="espn:pa", team_id=match.away_team_id, name="Starter", position="MID", age=0)
+    db.add_all([player, other, away_starter])
     db.flush()
     bet = PaperBet(match_id=match.id, player_id=player.id, market="PLAYER_SHOTS", selection="OVER", line=1.5,
                    bookmaker="DraftKings", odd_taken=2.0, prob_bot=0.5, stake_units=1.0)
@@ -755,10 +959,49 @@ def test_player_prop_bets_wait_for_stats_before_settling(db: Session) -> None:
     db.add(PlayerMatchStat(match_id=match.id, player_id=player.id, team_id=match.home_team_id, is_home=True,
                            minutes_played=90, shots=3, shots_on_target=1))
     db.commit()
-    assert bot_engine.settle_pending_paper_bets(db) == 2
+    # Only the home side's box score is in: the away player's bet keeps waiting.
+    assert bot_engine.settle_pending_paper_bets(db) == 1
     db.commit()
     assert bet.status == "WON" and bet.profit_units == pytest.approx(1.0)
-    assert absent.status == "VOID"  # stats are in, but this player did not play
+    assert absent.status == "PENDING"
+
+    db.add(PlayerMatchStat(match_id=match.id, player_id=away_starter.id, team_id=match.away_team_id,
+                           is_home=False, minutes_played=90))
+    db.commit()
+    assert bot_engine.settle_pending_paper_bets(db) == 1
+    assert absent.status == "VOID"  # his side's stats are in, but he did not play
+
+
+def test_player_prop_bets_void_when_box_score_never_arrives(db: Session) -> None:
+    league, matches = _league_with_history(db, rounds=1)
+    match = matches[0]
+    match.kickoff_utc = NOW - bot_engine.PROP_STATS_GRACE - timedelta(hours=1)
+    player = Player(external_id="espn:pg", team_id=match.home_team_id, name="Ghost", position="FWD", age=0)
+    db.add(player)
+    db.flush()
+    bet = PaperBet(match_id=match.id, player_id=player.id, market="PLAYER_SHOTS", selection="OVER", line=0.5,
+                   bookmaker="DraftKings", odd_taken=1.5, prob_bot=0.7, stake_units=1.0)
+    db.add(bet)
+    db.commit()
+    assert bot_engine.settle_pending_paper_bets(db) == 1
+    assert bet.status == "VOID" and bet.profit_units == 0.0
+
+
+def test_card_props_count_red_cards(db: Session) -> None:
+    league, matches = _league_with_history(db, rounds=1)
+    match = matches[0]
+    match.kickoff_utc = NOW - timedelta(hours=3)
+    player = Player(external_id="espn:pr", team_id=match.home_team_id, name="Hothead", position="DEF", age=0)
+    db.add(player)
+    db.flush()
+    bet = PaperBet(match_id=match.id, player_id=player.id, market="PLAYER_CARDS", selection="OVER", line=0.5,
+                   bookmaker="DraftKings", odd_taken=4.0, prob_bot=0.3, stake_units=1.0)
+    db.add(bet)
+    db.add(PlayerMatchStat(match_id=match.id, player_id=player.id, team_id=match.home_team_id, is_home=True,
+                           minutes_played=38, yellow_cards=0, red_cards=1))
+    db.commit()
+    assert bot_engine.settle_pending_paper_bets(db) == 1
+    assert bet.status == "WON"  # a straight red is a card
 
 
 def test_closing_lines_are_the_last_price_before_kickoff(db: Session) -> None:
@@ -770,8 +1013,13 @@ def test_closing_lines_are_the_last_price_before_kickoff(db: Session) -> None:
         db.add(OddsSnapshot(match_id=match.id, bookmaker="Pinnacle", market="1X2", selection="HOME",
                             odd_decimal=price, captured_at=captured))
     bet = PaperBet(match_id=match.id, market="1X2", selection="HOME", bookmaker="Bet365",
-                   odd_taken=2.1, prob_bot=0.5, stake_units=1.0)
-    db.add(bet)
+                   odd_taken=2.1, prob_bot=0.5, stake_units=1.0,
+                   placed_at=kickoff - timedelta(hours=5))
+    # Placed after the last capture before kick-off: no later price to compare with.
+    late_bet = PaperBet(match_id=match.id, market="1X2", selection="HOME", bookmaker="Pinnacle",
+                        odd_taken=1.9, prob_bot=0.55, stake_units=1.0,
+                        placed_at=kickoff - timedelta(minutes=30))
+    db.add_all([bet, late_bet])
     db.commit()
 
     assert bot_engine.mark_closing_lines(db) == 1
@@ -780,7 +1028,54 @@ def test_closing_lines_are_the_last_price_before_kickoff(db: Session) -> None:
     assert closing.odd_decimal == 1.9
     bot_engine.settle_pending_paper_bets(db)
     assert bet.closing_odd == 1.9  # Bet365 has no closing line: the sharp book's is used
+    assert late_bet.closing_odd is None  # same capture as the price taken: CLV stays empty
     assert bot_engine.mark_closing_lines(db) == 0  # idempotent
+
+
+def test_withdrawn_lines_are_neither_current_nor_closing(db: Session) -> None:
+    """A line or bookmaker missing from the latest capture has been withdrawn."""
+    league, matches = _league_with_history(db, rounds=1)
+    match = matches[0]
+    match.kickoff_utc = NOW - timedelta(hours=1)
+    kickoff = match.kickoff_utc
+    early, late = kickoff - timedelta(hours=30), kickoff - timedelta(hours=2)
+    rows = [
+        # 30 h before: Pinnacle and Bet365 offer 2.5 goals.
+        ("Pinnacle", "OU_2.5", "OVER", 2.5, 1.95, early),
+        ("Pinnacle", "OU_2.5", "UNDER", 2.5, 1.95, early),
+        ("Bet365", "OU_2.5", "UNDER", 2.5, 2.05, early),
+        ("Bet365", "1X2", "HOME", None, 2.4, early),
+        # 2 h before: only Pinnacle, and only the 3.5 line.
+        ("Pinnacle", "OU_3.5", "OVER", 3.5, 3.1, late),
+        ("Pinnacle", "OU_3.5", "UNDER", 3.5, 1.38, late),
+    ]
+    for book, market, sel, line, price, captured in rows:
+        db.add(OddsSnapshot(match_id=match.id, bookmaker=book, market=market, selection=sel,
+                            line=line, odd_decimal=price, captured_at=captured))
+    # A player prop captured on its own request keeps its own latest capture.
+    player = Player(external_id="espn:p-props", team_id=match.home_team_id, name="Prop Player",
+                    position="FWD", age=25)
+    db.add(player)
+    db.flush()
+    db.add(OddsSnapshot(match_id=match.id, player_id=player.id, bookmaker="DraftKings",
+                        market="PLAYER_SHOTS", selection="OVER", line=1.5, odd_decimal=1.8,
+                        captured_at=kickoff - timedelta(hours=20)))
+    db.commit()
+
+    snaps = db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all()
+    current = bot_engine.current_snapshots(snaps)
+    assert {(s.bookmaker, s.market) for s in current} == {
+        ("Pinnacle", "OU_3.5"),
+        ("DraftKings", "PLAYER_SHOTS"),
+    }
+
+    assert bot_engine.mark_closing_lines(db) == 3
+    db.commit()
+    closing = db.query(OddsSnapshot).filter(OddsSnapshot.is_closing_line.is_(True)).all()
+    assert {(s.bookmaker, s.market) for s in closing} == {
+        ("Pinnacle", "OU_3.5"),
+        ("DraftKings", "PLAYER_SHOTS"),
+    }
 
 
 # ---------------------------------------------------------------------------------------------
@@ -831,3 +1126,79 @@ def test_full_live_cycle_reports_and_scans(db: Session, monkeypatch: pytest.Monk
     assert status.live_sync.stats.errors == []
     scheduled_ids = [m.id for m in db.query(Match).filter(Match.status == "SCHEDULED").all()]
     assert db.query(ModelPrediction).filter(ModelPrediction.match_id.in_(scheduled_ids)).count() == 2
+
+
+# ---------------------------------------------------------------------------------------------
+# Several seasons in one live database
+# ---------------------------------------------------------------------------------------------
+def test_live_tables_and_totals_count_only_the_configured_season(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.routers import matches as matches_router
+    from backend.routers import players as players_router
+    from backend.routers import teams as teams_router
+    from backend.services.api_clients.ingest_utils import assign_matchdays_by_order
+
+    monkeypatch.setattr(settings, "DATA_MODE", "live")
+    monkeypatch.setattr(settings, "FOOTBALL_SEASON", "2026")
+    league = League(external_id="espn:two-seasons", name="Two Seasons", country="X", season="2026/2027")
+    db.add(league)
+    db.flush()
+    teams = [
+        Team(external_id=f"espn:ts{i}", league_id=league.id, name=f"Club {i}", short_name=f"C{i}")
+        for i in range(3)
+    ]
+    db.add_all(teams)
+    db.flush()
+    club_a, club_b, relegated = teams
+    striker = Player(external_id="espn:ts-striker", team_id=club_a.id, name="Two Season Striker",
+                     position="FWD", age=27)
+    db.add(striker)
+    db.flush()
+
+    def play(n: int, home: Team, away: Team, kickoff: datetime, goals: tuple[int, int]) -> Match:
+        match = Match(external_id=f"espn:ts-m{n}", league_id=league.id, matchday=0,
+                      home_team_id=home.id, away_team_id=away.id, kickoff_utc=kickoff,
+                      status="FINISHED", home_goals=goals[0], away_goals=goals[1])
+        db.add(match)
+        db.flush()
+        if striker.team_id in (home.id, away.id):
+            db.add(PlayerMatchStat(match_id=match.id, player_id=striker.id, team_id=striker.team_id,
+                                   is_home=home.id == striker.team_id, minutes_played=90,
+                                   goals=1, shots=3, shots_on_target=2))
+        return match
+
+    # 2025/26: three matches, one against the club relegated since.
+    play(1, club_a, relegated, datetime(2026, 3, 1, 15, tzinfo=timezone.utc), (2, 0))
+    play(2, relegated, club_b, datetime(2026, 3, 8, 15, tzinfo=timezone.utc), (1, 1))
+    play(3, club_b, club_a, datetime(2026, 4, 1, 15, tzinfo=timezone.utc), (0, 3))
+    # 2026/27: two matches between the clubs still in the league.
+    this_season = {
+        play(4, club_a, club_b, datetime(2026, 8, 20, 19, tzinfo=timezone.utc), (1, 0)).id,
+        play(5, club_b, club_a, datetime(2026, 9, 10, 19, tzinfo=timezone.utc), (2, 2)).id,
+    }
+    db.commit()
+
+    table = teams_router.list_teams(league_id=None, db=db)
+    assert {row.id for row in table} == {club_a.id, club_b.id}  # the relegated club is gone
+    a_row = next(row for row in table if row.id == club_a.id)
+    assert (a_row.played, a_row.wins, a_row.draws, a_row.points) == (2, 1, 1, 4)
+
+    listed = players_router.list_players(
+        league_id=None, team_id=None, position=None, search="Two Season",
+        include_inactive=False, db=db,
+    )
+    assert [(p.apps, p.minutes) for p in listed] == [(2, 180)]
+    detail = players_router._build_player_detail(db, striker.id, "goals", 0.5, 10)
+    assert (detail.season.apps, detail.season.goals, detail.season.team_matches) == (2, 2, 2)
+    assert detail.model.model_matches == 4  # the form history reaches into last season
+
+    listed_matches = matches_router.list_matches(
+        league_id=None, status=None, date_from=None, date_to=None, db=db
+    )
+    assert {m.id for m in listed_matches} == this_season
+
+    assign_matchdays_by_order(db, league.id, "espn:ts", since=datetime(2026, 7, 1, tzinfo=timezone.utc))
+    db.commit()
+    rounds = {m.external_id: m.matchday for m in db.query(Match).filter(Match.league_id == league.id)}
+    assert (rounds["espn:ts-m4"], rounds["espn:ts-m5"]) == (1, 2)  # the count restarts

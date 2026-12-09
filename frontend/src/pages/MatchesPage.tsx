@@ -5,12 +5,54 @@ import { CalendarDays, ChevronRight, Sparkles } from "lucide-react";
 import { fetchLeagues, fetchMatches } from "../api/client";
 import { ValueBadge } from "../components/common/ValueBadge";
 import type { MatchSummaryOut } from "../types";
-import { formatDateTime, formatOdd, formatPct, formatSignedPct } from "../utils/format";
+import {
+  formatKickoff,
+  formatOdd,
+  formatPct,
+  formatSignedPct,
+  formatStatus,
+  parseApiDate,
+} from "../utils/format";
+
+type Tab = "UPCOMING" | "FINISHED" | "POSTPONED";
+
+const TAB_LABELS: Record<Tab, string> = {
+  UPCOMING: "Próximos y en juego",
+  FINISHED: "Finalizados",
+  POSTPONED: "Aplazados o suspendidos",
+};
+
+/** Postponed, abandoned or cancelled fixtures have no date to wait for: they get their own tab. */
+function tabOf(m: MatchSummaryOut): Tab {
+  if (m.status === "FINISHED") return "FINISHED";
+  if (m.status === "SCHEDULED" || m.status === "LIVE") return "UPCOMING";
+  return "POSTPONED";
+}
+
+interface MatchdayGroup {
+  key: string;
+  title: string;
+  range: string;
+  matches: MatchSummaryOut[];
+}
+
+function kickoffMs(m: MatchSummaryOut): number {
+  return parseApiDate(m.kickoff_utc)?.getTime() ?? 0;
+}
+
+function dayRange(matches: MatchSummaryOut[]): string {
+  const times = matches.map(kickoffMs).filter((t) => t > 0);
+  if (times.length === 0) return "";
+  const fmt = new Intl.DateTimeFormat("es-ES", { day: "numeric", month: "short" });
+  const first = fmt.format(new Date(Math.min(...times)));
+  const last = fmt.format(new Date(Math.max(...times)));
+  return first === last ? first : `${first} – ${last}`;
+}
 
 export function MatchesPage() {
   const navigate = useNavigate();
   const [leagueId, setLeagueId] = useState<string>("");
-  const [status, setStatus] = useState<"SCHEDULED" | "FINISHED">("SCHEDULED");
+  const [tab, setTab] = useState<Tab>("UPCOMING");
 
   const { data: leagues = [] } = useQuery({
     queryKey: ["leagues"],
@@ -18,42 +60,55 @@ export function MatchesPage() {
     staleTime: 60_000,
   });
 
+  // One request for every status: matches in play or postponed must not vanish from both tabs.
   const {
-    data: matches = [],
+    data: allMatches = [],
     isLoading,
     isError,
     error,
   } = useQuery({
-    queryKey: ["matches", leagueId, status],
+    queryKey: ["matches", leagueId],
     queryFn: () =>
       fetchMatches({
         league_id: leagueId ? Number(leagueId) : undefined,
-        status,
       }),
   });
 
-  const groupedByMatchday = useMemo(() => {
-    const groups = new Map<string, MatchSummaryOut[]>();
-    const sorted = [...matches].sort((a, b) => {
-      if (status === "FINISHED") {
-        return new Date(b.kickoff_utc).getTime() - new Date(a.kickoff_utc).getTime();
-      }
-      return new Date(a.kickoff_utc).getTime() - new Date(b.kickoff_utc).getTime();
-    });
+  const counts = useMemo(() => {
+    const out: Record<Tab, number> = { UPCOMING: 0, FINISHED: 0, POSTPONED: 0 };
+    for (const m of allMatches) out[tabOf(m)] += 1;
+    return out;
+  }, [allMatches]);
 
+  // The third tab only exists while there is something in it.
+  const visibleTabs: Tab[] =
+    counts.POSTPONED > 0 ? ["UPCOMING", "FINISHED", "POSTPONED"] : ["UPCOMING", "FINISHED"];
+  const activeTab: Tab = visibleTabs.includes(tab) ? tab : "UPCOMING";
+
+  const matches = useMemo(
+    () => allMatches.filter((m) => tabOf(m) === activeTab),
+    [allMatches, activeTab]
+  );
+
+  // A matchday is played over several days: group by league and matchday, not by date.
+  const groups = useMemo<MatchdayGroup[]>(() => {
+    const byKey = new Map<string, MatchdayGroup>();
+    const sorted = [...matches].sort((a, b) =>
+      activeTab === "UPCOMING" ? kickoffMs(a) - kickoffMs(b) : kickoffMs(b) - kickoffMs(a)
+    );
     for (const m of sorted) {
-      const dayDate = new Intl.DateTimeFormat("es-ES", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-      }).format(new Date(m.kickoff_utc));
-      const key = `Jornada ${m.matchday} · ${m.league_name} (${dayDate})`;
-      const list = groups.get(key) ?? [];
-      list.push(m);
-      groups.set(key, list);
+      const key = `${m.league_id}-${m.matchday}`;
+      let group = byKey.get(key);
+      if (!group) {
+        group = { key, title: `${m.league_name} · Jornada ${m.matchday}`, range: "", matches: [] };
+        byKey.set(key, group);
+      }
+      group.matches.push(m);
     }
-    return Array.from(groups.entries());
-  }, [matches, status]);
+    const out = Array.from(byKey.values());
+    for (const g of out) g.range = dayRange(g.matches);
+    return out;
+  }, [matches, activeTab]);
 
   return (
     <div className="space-y-6">
@@ -64,7 +119,8 @@ export function MatchesPage() {
             Centro de Partidos
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Proyecciones Dixon-Coles (λ Local vs λ Visitante), probabilidades 1X2 y señales EV+ por jornada.
+            Proyecciones Dixon-Coles (λ local vs λ visitante), probabilidades 1X2 y señales EV+ por
+            jornada. Horas en tu zona horaria.
           </p>
         </div>
       </div>
@@ -92,25 +148,25 @@ export function MatchesPage() {
           </div>
 
           <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-1">
-            {(["SCHEDULED", "FINISHED"] as const).map((st) => (
+            {visibleTabs.map((t) => (
               <button
-                key={st}
+                key={t}
                 type="button"
-                onClick={() => setStatus(st)}
+                onClick={() => setTab(t)}
                 className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
-                  status === st
+                  activeTab === t
                     ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/30"
                     : "text-slate-400 hover:text-slate-200 border border-transparent"
                 }`}
               >
-                {st === "SCHEDULED" ? "Programados" : "Finalizados"}
+                {TAB_LABELS[t]} ({counts[t]})
               </button>
             ))}
           </div>
         </div>
 
         <div className="text-xs font-mono text-slate-400 tabular-nums">
-          {matches.length} partidos encontrados
+          {matches.length} partidos
         </div>
       </div>
 
@@ -123,22 +179,23 @@ export function MatchesPage() {
         <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-10 text-center text-sm text-rose-400">
           Error cargando partidos: {(error as Error).message}
         </div>
-      ) : groupedByMatchday.length === 0 ? (
+      ) : groups.length === 0 ? (
         <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-10 text-center text-sm text-slate-400">
           No hay partidos disponibles para los filtros seleccionados.
         </div>
       ) : (
         <div className="space-y-5">
-          {groupedByMatchday.map(([groupTitle, list]) => (
+          {groups.map((group) => (
             <div
-              key={groupTitle}
+              key={group.key}
               className="rounded-xl border border-slate-800 bg-slate-900/90 overflow-hidden"
             >
-              <div className="border-b border-slate-800 bg-slate-950/80 px-4 py-2.5 text-xs font-mono font-semibold uppercase tracking-wider text-cyan-400">
-                {groupTitle}
+              <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/80 px-4 py-2.5 text-xs font-mono font-semibold uppercase tracking-wider">
+                <span className="text-cyan-400">{group.title}</span>
+                <span className="normal-case text-slate-500">{group.range}</span>
               </div>
               <div className="divide-y divide-slate-800/70">
-                {list.map((m) => (
+                {group.matches.map((m) => (
                   <div
                     key={m.id}
                     onClick={() => navigate(`/matches/${m.id}`)}
@@ -146,7 +203,16 @@ export function MatchesPage() {
                   >
                     {/* Kickoff */}
                     <div className="md:col-span-2 text-xs font-mono text-slate-400 tabular-nums">
-                      {formatDateTime(m.kickoff_utc)}
+                      <div>{formatKickoff(m.kickoff_utc)}</div>
+                      {m.status !== "SCHEDULED" && m.status !== "FINISHED" && (
+                        <div
+                          className={
+                            m.status === "LIVE" ? "text-rose-400 font-semibold" : "text-slate-500"
+                          }
+                        >
+                          {formatStatus(m.status)}
+                        </div>
+                      )}
                     </div>
 
                     {/* Matchup & Score */}
@@ -173,7 +239,7 @@ export function MatchesPage() {
 
                     {/* Lambdas or xG */}
                     <div className="md:col-span-2 text-xs font-mono tabular-nums">
-                      <div className="text-slate-400">λ Modelo</div>
+                      <div className="text-slate-400">λ modelo</div>
                       <div className="text-cyan-400 font-semibold">
                         {formatOdd(m.lambda_home)} vs {formatOdd(m.lambda_away)}
                       </div>
@@ -211,7 +277,9 @@ export function MatchesPage() {
                           {m.max_ev !== null ? ` (${formatSignedPct(m.max_ev, 1)})` : ""}
                         </ValueBadge>
                       ) : (
-                        <span className="text-xs font-mono text-slate-500">Sin EV+</span>
+                        <span className="text-xs font-mono text-slate-500">
+                          {m.status === "SCHEDULED" ? "Sin EV+" : ""}
+                        </span>
                       )}
                       <ChevronRight className="h-4 w-4 text-slate-500" />
                     </div>

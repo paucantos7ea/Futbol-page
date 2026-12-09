@@ -1,9 +1,10 @@
 """SQLAlchemy 2.0 ORM models for the Football Quant Local Platform."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -92,8 +93,22 @@ class Player(Base):
     )
     name: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
     position: Mapped[str] = mapped_column(String(10), nullable=False)
-    age: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 0 = unknown (box scores carry no age; the ESPN roster sync fills it in).
+    age: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     photo_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    jersey: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    nationality: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    birth_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # available | injured | doubtful | suspended
+    availability: Mapped[str] = mapped_column(
+        String(20), default="available", nullable=False
+    )
+    status_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # False once the player no longer appears in his club's roster (transfer, loan, release).
+    in_squad: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    roster_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     team: Mapped["Team"] = relationship(back_populates="players")
     match_stats: Mapped[list["PlayerMatchStat"]] = relationship(
