@@ -39,6 +39,7 @@ export interface PlayerBasicOut {
   availability: PlayerAvailability | string;
   status_note: string | null;
   in_squad: boolean;
+  is_priceable?: boolean;
   team_name: string | null;
   team_short_name: string | null;
   /** League matches played this season (minutes > 0) and minutes. */
@@ -231,8 +232,8 @@ export interface TeamAnalyticsOut {
   smoothed_defense_away: number;
   over_25_pct: number;
   btts_pct: number;
-  avg_corners: number;
-  avg_yellow_cards: number;
+  avg_corners: number | null;
+  avg_yellow_cards: number | null;
   /** Position in its league table. */
   rank: number;
 }
@@ -326,6 +327,7 @@ export interface PlayerDetailOut {
   availability: PlayerAvailability | string;
   status_note: string | null;
   in_squad: boolean;
+  is_priceable?: boolean;
   team_id: number;
   team_name: string;
   team_short_name: string;
@@ -525,5 +527,6 @@ export interface BotStatusOut {
   matches_finished: number;
   matches_scheduled: number;
   active_value_bets: number;
+  unavailable_statuses?: string[];
   quotas: ApiQuotaOut[];
 }

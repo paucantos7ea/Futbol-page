@@ -48,9 +48,9 @@ function MessageList({ items, tone }: { items: string[]; tone: "error" | "warnin
   if (items.length === 0) return null;
   return (
     <ul className="space-y-1.5">
-      {items.map((text) => (
+      {items.map((text, idx) => (
         <li
-          key={text}
+          key={`${idx}-${text}`}
           className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${MESSAGE_TONE_CLASSES[tone]}`}
         >
           {tone === "note" ? (
@@ -83,7 +83,7 @@ function LiveSyncPanel({ status }: { status: BotStatusOut }) {
         <div>
           <h2 className="flex items-center gap-2 text-base font-bold text-slate-100">
             <CloudDownload className="h-4 w-4 text-amber-300" />
-            Ingesta live · temporada {status.season}
+            Ingesta live · temporada {formatSeason(status.season)}
           </h2>
           <p className="text-xs text-slate-400">
             Partidos y estadísticas: {providerName}. Cuotas: The Odds API
@@ -236,7 +236,7 @@ export function BotControlPage() {
     null
   );
 
-  const { data: status, isLoading: loadingStatus } = useQuery({
+  const { data: status, isLoading: loadingStatus, isError: statusFailed } = useQuery({
     queryKey: ["bot-status"],
     queryFn: fetchBotStatus,
     refetchInterval: 15_000,
@@ -362,12 +362,18 @@ export function BotControlPage() {
 
         <span
           className={`rounded-full px-3.5 py-1.5 text-xs font-mono font-bold border ${
-            isLive
+            !status
+              ? "border-slate-700 bg-slate-900 text-slate-400"
+              : isLive
               ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
               : "border-cyan-500/40 bg-cyan-500/15 text-cyan-300"
           }`}
         >
-          MODO: {isLive ? "LIVE · DATOS REALES" : "DEMO · DATOS SIMULADOS"}
+          {!status
+            ? statusFailed
+              ? "SIN CONEXIÓN"
+              : "CONECTANDO…"
+            : `MODO: ${isLive ? "LIVE · DATOS REALES" : "DEMO · DATOS SIMULADOS"}`}
         </span>
       </div>
 
@@ -437,9 +443,11 @@ export function BotControlPage() {
 
         <button
           type="button"
-          disabled={resetMockMutation.isPending || isLive}
+          disabled={resetMockMutation.isPending || !status || isLive}
           title={
-            isLive
+            !status
+              ? "Esperando conexión con el backend"
+              : isLive
               ? "Solo disponible con DATA_MODE=mock"
               : "Borra la demo (paper bets incluidas) y la vuelve a generar con los parámetros por defecto"
           }
@@ -451,11 +459,15 @@ export function BotControlPage() {
         </button>
       </div>
 
-      {isLive && status ? (
+      {status && isLive ? (
         <LiveSyncPanel status={status} />
-      ) : (
-        <DemoPanel dataset={status?.mock_dataset ?? null} liveHint={liveHint} />
-      )}
+      ) : status ? (
+        <DemoPanel dataset={status.mock_dataset ?? null} liveHint={liveHint} />
+      ) : statusFailed ? (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-300">
+          No se pudo conectar con el backend. Comprueba que FastAPI está escuchando en el puerto 8000.
+        </div>
+      ) : null}
 
       {/* Quotas + Settings Form */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">

@@ -43,12 +43,22 @@ export function PaperBettingPage() {
   const queryClient = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<string>("");
 
-  const { data: metrics, isLoading: loadingMetrics } = useQuery({
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const {
+    data: metrics,
+    isLoading: loadingMetrics,
+    isError: metricsFailed,
+  } = useQuery({
     queryKey: ["paper-bet-metrics"],
     queryFn: fetchPaperBetMetrics,
   });
 
-  const { data: bets = [], isLoading: loadingBets } = useQuery({
+  const {
+    data: bets = [],
+    isLoading: loadingBets,
+    isError: betsFailed,
+  } = useQuery({
     queryKey: ["paper-bets", statusFilter],
     queryFn: () => fetchPaperBets({ status: statusFilter || undefined }),
   });
@@ -56,8 +66,12 @@ export function PaperBettingPage() {
   const deleteMutation = useMutation({
     mutationFn: (id: number) => deletePaperBet(id),
     onSuccess: () => {
+      setActionError(null);
       queryClient.invalidateQueries({ queryKey: ["paper-bets"] });
       queryClient.invalidateQueries({ queryKey: ["paper-bet-metrics"] });
+    },
+    onError: (err: Error) => {
+      setActionError(err.message || "No se pudo eliminar la apuesta.");
     },
   });
 
@@ -75,6 +89,13 @@ export function PaperBettingPage() {
           Auditoría completa de rendimiento virtual, Closing Line Value (CLV), calibración Brier/Log-Loss y drawdown.
         </p>
       </div>
+
+      {(metricsFailed || actionError) && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+          {actionError ??
+            "No se pudieron cargar las métricas de Paper Betting. Revisa que el backend esté en marcha."}
+        </div>
+      )}
 
       {/* Primary KPIs */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -271,6 +292,10 @@ export function PaperBettingPage() {
         {loadingBets ? (
           <div className="p-8 text-center text-sm text-slate-400">
             Cargando historial de paper betting...
+          </div>
+        ) : betsFailed ? (
+          <div className="p-8 text-center text-sm text-rose-300">
+            No se pudo cargar el registro de apuestas. Comprueba que el backend está activo.
           </div>
         ) : bets.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-400">

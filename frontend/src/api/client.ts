@@ -42,11 +42,11 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   // Strictly relative /api/* paths — frontend NEVER calls external APIs
   const response = await fetch(path, {
+    ...init,
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
 
   if (!response.ok) {

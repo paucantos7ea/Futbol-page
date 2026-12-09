@@ -54,7 +54,11 @@ export function TeamsAnalyticsPage() {
     queryFn: () => fetchTeams(leagueId ? Number(leagueId) : undefined),
   });
 
-  const { data: teamDetail, isLoading: loadingDetail } = useQuery({
+  const {
+    data: teamDetail,
+    isLoading: loadingDetail,
+    isError: detailFailed,
+  } = useQuery({
     queryKey: ["team-detail", selectedTeamId],
     queryFn: () => fetchTeamDetail(selectedTeamId as number),
     enabled: selectedTeamId !== null,
@@ -167,19 +171,25 @@ export function TeamsAnalyticsPage() {
       }),
       columnHelper.accessor("avg_corners", {
         header: "Córners/p",
-        cell: (info) => (
-          <span className="font-mono text-xs text-slate-300 tabular-nums">
-            {info.getValue().toFixed(1)}
-          </span>
-        ),
+        cell: (info) => {
+          const val = info.getValue();
+          return (
+            <span className="font-mono text-xs text-slate-300 tabular-nums">
+              {val !== null ? val.toFixed(1) : "—"}
+            </span>
+          );
+        },
       }),
       columnHelper.accessor("avg_yellow_cards", {
         header: "Amarillas/p",
-        cell: (info) => (
-          <span className="font-mono text-xs text-amber-400 tabular-nums">
-            {info.getValue().toFixed(1)}
-          </span>
-        ),
+        cell: (info) => {
+          const val = info.getValue();
+          return (
+            <span className="font-mono text-xs text-amber-400 tabular-nums">
+              {val !== null ? val.toFixed(1) : "—"}
+            </span>
+          );
+        },
       }),
       columnHelper.accessor("elo_rating", {
         header: "Elo",
@@ -249,7 +259,11 @@ export function TeamsAnalyticsPage() {
               <X className="h-4 w-4" />
             </button>
           </div>
-          {loadingDetail || !teamDetail ? (
+          {detailFailed ? (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+              No se pudo cargar la ficha del equipo. Revisa que el backend esté activo.
+            </div>
+          ) : loadingDetail || !teamDetail ? (
             <div className="text-xs text-slate-400">Cargando partidos...</div>
           ) : (
             <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">

@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { DataModeBanner } from "./components/layout/DataModeBanner";
 import { Sidebar } from "./components/layout/Sidebar";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 
 // Each page is its own chunk: the first load only downloads the page being opened.
 const ValueRadarPage = lazy(() =>
@@ -54,18 +55,20 @@ export function App() {
           <main className="lg:pl-64 min-h-screen">
             <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 lg:px-8">
               <DataModeBanner />
-              <Suspense fallback={<PageFallback />}>
-                <Routes>
-                  <Route path="/" element={<ValueRadarPage />} />
-                  <Route path="/matches" element={<MatchesPage />} />
-                  <Route path="/matches/:id" element={<MatchDetailPage />} />
-                  <Route path="/players" element={<PlayersLabPage />} />
-                  <Route path="/teams" element={<TeamsAnalyticsPage />} />
-                  <Route path="/paper-betting" element={<PaperBettingPage />} />
-                  <Route path="/bot-control" element={<BotControlPage />} />
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-              </Suspense>
+              <ErrorBoundary>
+                <Suspense fallback={<PageFallback />}>
+                  <Routes>
+                    <Route path="/" element={<ValueRadarPage />} />
+                    <Route path="/matches" element={<MatchesPage />} />
+                    <Route path="/matches/:id" element={<MatchDetailPage />} />
+                    <Route path="/players" element={<PlayersLabPage />} />
+                    <Route path="/teams" element={<TeamsAnalyticsPage />} />
+                    <Route path="/paper-betting" element={<PaperBettingPage />} />
+                    <Route path="/bot-control" element={<BotControlPage />} />
+                    <Route path="*" element={<Navigate to="/" replace />} />
+                  </Routes>
+                </Suspense>
+              </ErrorBoundary>
             </div>
           </main>
         </div>

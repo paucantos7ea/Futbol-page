@@ -104,11 +104,16 @@ function NextMatchLine({ player }: { player: PlayerDetailOut }) {
   );
 }
 
-/** Mirrors the backend rule: injured, suspended or out-of-squad players are never priced. */
-const UNAVAILABLE_STATUSES = new Set(["injured", "suspended"]);
-
+/** Uses backend-provided `is_priceable` flag (fallback for cached payloads). */
 function isPriced(player: PlayerDetailOut): boolean {
-  return player.in_squad && !UNAVAILABLE_STATUSES.has(player.availability);
+  if (typeof player.is_priceable === "boolean") {
+    return player.is_priceable;
+  }
+  return (
+    player.in_squad &&
+    player.availability !== "injured" &&
+    player.availability !== "suspended"
+  );
 }
 
 function SeasonLine({ player }: { player: PlayerDetailOut }) {
@@ -166,7 +171,9 @@ function NoMinutesPanel({ player }: { player: PlayerDetailOut }) {
           <AlertTriangle className="h-4 w-4" />
           No ha jugado ningún partido de liga esta temporada
         </div>
-        {player.status_note && <p className="text-sm text-amber-100/90">{player.status_note}</p>}
+        {player.status_note && player.availability === "available" && (
+          <p className="text-sm text-amber-100/90">{player.status_note}</p>
+        )}
         <p className="text-xs text-amber-100/70">
           Sin minutos no hay serie, ni hit rates, ni probabilidades: el bot no inventa estadísticas
           y no busca value bets de props para él hasta que juegue.
@@ -328,7 +335,11 @@ export function PlayersLabPage() {
     staleTime: 60_000,
   });
 
-  const { data: players = [], isLoading: loadingPlayers } = useQuery({
+  const {
+    data: players = [],
+    isLoading: loadingPlayers,
+    isError: playersFailed,
+  } = useQuery({
     queryKey: ["players", leagueId, teamId, position, search],
     queryFn: () =>
       fetchPlayers({
@@ -568,6 +579,10 @@ export function PlayersLabPage() {
           <div className="divide-y divide-slate-800/70 overflow-y-auto flex-1">
             {loadingPlayers ? (
               <div className="p-4 text-xs text-slate-400">Cargando jugadores...</div>
+            ) : playersFailed ? (
+              <div className="p-4 text-xs text-rose-300">
+                Error al cargar la lista de jugadores. Revisa la conexión con el backend.
+              </div>
             ) : players.length === 0 ? (
               <div className="p-4 text-xs text-slate-400">Sin resultados.</div>
             ) : (
@@ -724,7 +739,7 @@ export function PlayersLabPage() {
             <div className="rounded-xl border border-slate-800 bg-slate-900/90 p-10 text-center text-sm text-slate-400">
               Calculando modelo discreto del jugador...
             </div>
-          ) : detailFailed ? (
+          ) : detailFailed || (playersFailed && !playerDetail) ? (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-10 text-center text-sm text-rose-300">
               No se pudo cargar el jugador. Revisa que el backend esté en marcha y vuelve a
               intentarlo.
