@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from backend.config import settings
 from backend.core.math_engine import expected_goals_lambdas, football_poisson_model
 from backend.models import (
     BotSetting,
@@ -353,7 +354,7 @@ def seed_database(db: Session, force_reset: bool = False) -> None:
             "external_id": "mock_league:laliga",
             "name": "LaLiga",
             "country": "Spain",
-            "season": "2025/2026",
+            "season": settings.season_label,
             "avg_home": 1.48,
             "avg_away": 1.14,
             "teams": LALIGA_TEAMS,
@@ -362,7 +363,7 @@ def seed_database(db: Session, force_reset: bool = False) -> None:
             "external_id": "mock_league:epl",
             "name": "Premier League",
             "country": "England",
-            "season": "2025/2026",
+            "season": settings.season_label,
             "avg_home": 1.56,
             "avg_away": 1.24,
             "teams": PREMIER_LEAGUE_TEAMS,

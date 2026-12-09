@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -37,13 +37,14 @@ from backend.models import (
     Team,
     ValueBet,
 )
-from backend.services.api_clients.football_stats_client import FootballStatsClient
-from backend.services.api_clients.odds_api_client import OddsApiClient
+from backend.services.api_clients.football_stats_client import build_stats_client
+from backend.services.api_clients.ingest_utils import SyncReport
+from backend.services.api_clients.odds_api_client import OddsApiClient, OddsSyncReport
 
 logger = logging.getLogger(__name__)
 
+# data_mode is not stored here: the .env file (DATA_MODE) is its only source of truth.
 DEFAULT_SETTINGS: dict[str, str] = {
-    "data_mode": settings.DATA_MODE.lower() if settings.DATA_MODE else "mock",
     "dixon_coles_rho": "-0.10",
     "bayesian_prior_n0": "5.0",
     "kelly_fraction": "0.25",
@@ -73,9 +74,16 @@ MATCH_MARKET_EXPECTED_SELECTIONS: dict[str, tuple[str, ...]] = {
     "BTTS": ("YES", "NO"),
 }
 
+# Minimum prior league matches per team before a finished match gets a backfilled prediction
+# (same rule as the mock seed, which starts at matchday 6).
+MIN_PRIOR_MATCHES_FOR_BACKFILL = 5
+
 _scheduler_lock = threading.Lock()
+# Serializes bot cycles and recalculations (scheduler thread vs. "Ejecutar Bot" vs. settings).
+_cycle_lock = threading.RLock()
 _scheduler: BackgroundScheduler | None = None
 _last_run_at: datetime | None = None
+_last_live_sync: dict[str, Any] | None = None
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -92,11 +100,8 @@ def get_settings_dict(db: Session) -> dict[str, Any]:
     """Load persisted bot settings merged with defaults as typed Python values."""
     rows = {row.key: row.value for row in db.query(BotSetting).all()}
     merged = {**DEFAULT_SETTINGS, **rows}
-    mode = str(merged["data_mode"]).strip().lower()
-    if mode not in {"mock", "live"}:
-        mode = "mock"
     return {
-        "data_mode": mode,
+        "data_mode": settings.data_mode,
         "dixon_coles_rho": float(merged["dixon_coles_rho"]),
         "bayesian_prior_n0": float(merged["bayesian_prior_n0"]),
         "kelly_fraction": float(merged["kelly_fraction"]),
@@ -358,6 +363,100 @@ def _upsert_match_prediction(
     return existing
 
 
+def _backfill_finished_predictions(
+    db: Session,
+    matches: list[Match],
+    league_id: int,
+    n0: float,
+    rho: float,
+) -> int:
+    """Predict finished matches without a stored prediction using only pre-kickoff data.
+
+    Strengths are recomputed with before_dt = kickoff, so a match's own result (and every
+    later one) never leaks into its prediction and Brier / Log-Loss stay honest. Matches where
+    either team has fewer than MIN_PRIOR_MATCHES_FOR_BACKFILL earlier games are skipped.
+    """
+    created = 0
+    cache: dict[datetime, dict[str, Any]] = {}
+    for match in matches:
+        kickoff = _ensure_utc(match.kickoff_utc)
+        strengths = cache.get(kickoff)
+        if strengths is None:
+            strengths = compute_team_strengths(db, league_id, n0=n0, before_dt=kickoff)
+            cache[kickoff] = strengths
+        teams = strengths["teams"]
+        h_n = int(teams.get(match.home_team_id, {}).get("sample_size", 0))
+        a_n = int(teams.get(match.away_team_id, {}).get("sample_size", 0))
+        if min(h_n, a_n) < MIN_PRIOR_MATCHES_FOR_BACKFILL:
+            continue
+        # Stamp the prediction just before kickoff, when it could have been made.
+        _upsert_match_prediction(db, match, strengths, rho, kickoff - timedelta(hours=1))
+        created += 1
+    return created
+
+
+def mark_closing_lines(db: Session) -> int:
+    """Flag the last pre-kickoff snapshot of each price as its closing line (for CLV).
+
+    Runs for matches that have kicked off and have no closing line yet. No API call needed:
+    the closing line is the latest price we captured before kickoff.
+    """
+    now = datetime.now(timezone.utc)
+    with_odds = db.query(OddsSnapshot.match_id).distinct()
+    with_closing = (
+        db.query(OddsSnapshot.match_id).filter(OddsSnapshot.is_closing_line.is_(True)).distinct()
+    )
+    started = (
+        db.query(Match)
+        .filter(
+            Match.status.in_(("LIVE", "FINISHED")),
+            Match.kickoff_utc <= now,
+            Match.id.in_(with_odds),
+            ~Match.id.in_(with_closing),
+        )
+        .all()
+    )
+    flagged = 0
+    for match in started:
+        kickoff = _ensure_utc(match.kickoff_utc)
+        latest: dict[tuple[Any, ...], OddsSnapshot] = {}
+        for snap in db.query(OddsSnapshot).filter(OddsSnapshot.match_id == match.id).all():
+            captured = _ensure_utc(snap.captured_at)
+            if captured > kickoff:
+                continue
+            key = (snap.bookmaker, snap.market, snap.selection, snap.line, snap.player_id)
+            prev = latest.get(key)
+            if prev is None or captured >= _ensure_utc(prev.captured_at):
+                latest[key] = snap
+        for snap in latest.values():
+            snap.is_closing_line = True
+            flagged += 1
+    return flagged
+
+
+def _closing_odd_for_bet(db: Session, bet: PaperBet, match_id: int) -> float | None:
+    """Closing price for a bet: same bookmaker first, then the sharp book, then any book."""
+    query = db.query(OddsSnapshot).filter(
+        OddsSnapshot.match_id == match_id,
+        OddsSnapshot.market == bet.market,
+        OddsSnapshot.selection == bet.selection,
+        OddsSnapshot.is_closing_line.is_(True),
+    )
+    query = (
+        query.filter(OddsSnapshot.player_id.is_(None))
+        if bet.player_id is None
+        else query.filter(OddsSnapshot.player_id == bet.player_id)
+    )
+    if bet.line is not None:
+        query = query.filter(OddsSnapshot.line == bet.line)
+    snaps = query.order_by(OddsSnapshot.captured_at.desc()).all()
+    for preferred in ([bet.bookmaker], list(SHARP_BOOKMAKERS)):
+        for snap in snaps:
+            if snap.bookmaker in preferred:
+                return snap.odd_decimal
+    return snaps[0].odd_decimal if snaps else None
+
+
 def _compute_consensus_novig(
     snapshots: list[OddsSnapshot],
     expected_selections: tuple[str, ...],
@@ -489,20 +588,7 @@ def settle_pending_paper_bets(db: Session) -> int:
 
         # Populate closing odd if available on finished match
         if bet.closing_odd is None:
-            close_snap = (
-                db.query(OddsSnapshot)
-                .filter(
-                    OddsSnapshot.match_id == match.id,
-                    OddsSnapshot.market == bet.market,
-                    OddsSnapshot.selection == bet.selection,
-                    OddsSnapshot.is_closing_line.is_(True),
-                    OddsSnapshot.player_id == bet.player_id,
-                )
-                .order_by(OddsSnapshot.captured_at.desc())
-                .first()
-            )
-            if close_snap is not None:
-                bet.closing_odd = close_snap.odd_decimal
+            bet.closing_odd = _closing_odd_for_bet(db, bet, match.id)
 
         outcome: str | None = None
         if bet.market == "1X2":
@@ -535,6 +621,16 @@ def settle_pending_paper_bets(db: Session) -> int:
                 outcome = "WON" if not both_scored else "LOST"
         elif bet.market in PLAYER_PROP_MARKET_STAT and bet.player_id is not None:
             stat_key = PLAYER_PROP_MARKET_STAT[bet.market]
+            match_has_stats = (
+                db.query(PlayerMatchStat.id)
+                .filter(PlayerMatchStat.match_id == match.id)
+                .first()
+                is not None
+            )
+            if not match_has_stats:
+                # Live mode downloads player stats after the final whistle: wait for them
+                # instead of voiding the bet.
+                continue
             p_stat = (
                 db.query(PlayerMatchStat)
                 .filter(
@@ -572,6 +668,11 @@ def settle_pending_paper_bets(db: Session) -> int:
 
 def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
     """Recompute league strengths, Dixon-Coles predictions, ValueBets, auto-bets & settlement."""
+    with _cycle_lock:
+        return _recalculate_models_and_value_bets(db)
+
+
+def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
     cfg = get_settings_dict(db)
     rho = cfg["dixon_coles_rho"]
     n0 = cfg["bayesian_prior_n0"]
@@ -602,6 +703,11 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             .filter(Match.league_id == league.id, Match.status == "SCHEDULED")
             .all()
         )
+        for match in scheduled:
+            pred = _upsert_match_prediction(db, match, strengths, rho, now)
+            predictions_by_match[match.id] = pred
+            predictions_updated += 1
+
         missing_finished = (
             db.query(Match)
             .outerjoin(ModelPrediction, ModelPrediction.match_id == Match.id)
@@ -610,12 +716,12 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
                 Match.status == "FINISHED",
                 ModelPrediction.id.is_(None),
             )
+            .order_by(Match.kickoff_utc.asc())
             .all()
         )
-        for match in scheduled + missing_finished:
-            pred = _upsert_match_prediction(db, match, strengths, rho, now)
-            predictions_by_match[match.id] = pred
-            predictions_updated += 1
+        predictions_updated += _backfill_finished_predictions(
+            db, missing_finished, league.id, n0, rho
+        )
 
     db.flush()
 
@@ -862,27 +968,87 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
     }
 
 
+def purge_mock_data(db: Session) -> int:
+    """Delete every mock league (and, by cascade, its teams, matches, odds and bets).
+
+    Live mode uses its own SQLite file, so this only matters when that file was pointed at a
+    database that also holds the mock seed. Returns the number of mock leagues removed.
+    """
+    mock_leagues = db.query(League).filter(League.external_id.like("mock_%")).all()
+    if not mock_leagues:
+        return 0
+    league_ids = [lg.id for lg in mock_leagues]
+    db.query(League).filter(League.id.in_(league_ids)).delete(synchronize_session=False)
+    # Defensive cleanup in case foreign keys were off when rows were written.
+    db.query(Team).filter(Team.external_id.like("mock_%")).delete(synchronize_session=False)
+    db.query(Match).filter(Match.external_id.like("mock_%")).delete(synchronize_session=False)
+    db.query(Player).filter(Player.external_id.like("mock_%")).delete(synchronize_session=False)
+    db.commit()
+    logger.info("Removed %d mock leagues from the live database.", len(league_ids))
+    return len(league_ids)
+
+
+def run_live_ingestion(db: Session) -> dict[str, Any]:
+    """Download fixtures/stats and odds for live mode and return a report for the UI."""
+    started = datetime.now(timezone.utc)
+    provider = settings.stats_provider
+    stats_report = SyncReport(provider=provider)
+    try:
+        client = build_stats_client(provider)
+        try:
+            client.sync(db, stats_report)  # type: ignore[attr-defined]
+        finally:
+            client.close()
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Football stats sync error during bot cycle")
+        stats_report.add_error(f"Error inesperado en la ingesta de partidos: {exc}")
+
+    other_sources = (
+        db.query(Match.id)
+        .filter(~Match.external_id.like(f"{provider}:%"), ~Match.external_id.like("mock_%"))
+        .first()
+    )
+    if other_sources is not None:
+        stats_report.notes.append(
+            "La base live tiene partidos de otro proveedor. Si cambiaste "
+            "FOOTBALL_STATS_PROVIDER, borra backend/data/football_quant_live.db para no duplicar."
+        )
+
+    odds_report = OddsSyncReport()
+    try:
+        with OddsApiClient() as odds_client:
+            odds_client.sync(db, odds_report)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Odds API sync error during bot cycle")
+        odds_report.add_error(f"Error inesperado en la ingesta de cuotas: {exc}")
+
+    return {
+        "started_at": started,
+        "finished_at": datetime.now(timezone.utc),
+        "season": settings.season_label,
+        "stats": stats_report.as_dict(),
+        "odds": odds_report.as_dict(),
+    }
+
+
+def get_last_live_sync() -> dict[str, Any] | None:
+    return _last_live_sync
+
+
 def run_bot_cycle(db: Session) -> dict[str, Any]:
     """Execute one full bot cycle: live ingestion (if DATA_MODE=live) + modeling + EV scan."""
-    global _last_run_at
-    cfg = get_settings_dict(db)
+    global _last_run_at, _last_live_sync
+    with _cycle_lock:
+        if settings.is_live:
+            _last_live_sync = run_live_ingestion(db)
+            mark_closing_lines(db)
+            db.commit()
 
-    if cfg["data_mode"] == "live":
-        try:
-            with FootballStatsClient() as stats_client:
-                stats_client.sync_leagues_and_matches(db)
-        except Exception as exc:
-            logger.warning("Football stats sync error during bot cycle: %s", exc)
-
-        try:
-            with OddsApiClient() as odds_client:
-                odds_client.sync_odds(db)
-        except Exception as exc:
-            logger.warning("Odds API sync error during bot cycle: %s", exc)
-
-    summary = recalculate_models_and_value_bets(db)
-    _last_run_at = datetime.now(timezone.utc)
-    return summary
+        summary = recalculate_models_and_value_bets(db)
+        _last_run_at = datetime.now(timezone.utc)
+        return summary
 
 
 def _scheduled_job() -> None:
@@ -896,14 +1062,21 @@ def _scheduled_job() -> None:
         db.close()
 
 
-def start_scheduler() -> None:
-    """Start the APScheduler background interval job if not already running."""
+def start_scheduler(run_immediately: bool = False) -> None:
+    """Start the APScheduler background interval job if not already running.
+
+    In live mode the first cycle runs a few seconds after start-up instead of waiting a
+    full interval, so fresh data shows up right away.
+    """
     global _scheduler
     with _scheduler_lock:
         if _scheduler is not None and _scheduler.running:
             return
         interval_minutes = max(1, int(settings.BOT_SCAN_INTERVAL_MINUTES))
         sched = BackgroundScheduler(timezone=timezone.utc)
+        job_kwargs: dict[str, Any] = {}
+        if run_immediately:
+            job_kwargs["next_run_time"] = datetime.now(timezone.utc) + timedelta(seconds=5)
         sched.add_job(
             _scheduled_job,
             trigger="interval",
@@ -911,6 +1084,8 @@ def start_scheduler() -> None:
             id="football_quant_bot_scan",
             replace_existing=True,
             max_instances=1,
+            coalesce=True,
+            **job_kwargs,
         )
         sched.start()
         _scheduler = sched

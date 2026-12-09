@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  CloudDownload,
   Database,
+  Info,
   Play,
   RotateCcw,
   Save,
@@ -18,14 +20,111 @@ import {
   updateBotSettings,
 } from "../api/client";
 import { KpiCard } from "../components/common/KpiCard";
-import type { ApiQuotaOut, BotSettingsUpdate } from "../types";
+import type { ApiQuotaOut, BotSettingsUpdate, BotStatusOut } from "../types";
 import { formatDateTime } from "../utils/format";
 
 const PROVIDER_LABELS: Record<string, { title: string; windowLabel: string }> = {
+  espn: { title: "ESPN (pública, sin clave)", windowLabel: "Tope de cortesía (2000 req/día)" },
   api_football: { title: "API-Football v3", windowLabel: "Límite diario (95 req/día)" },
   goal_api: { title: "GOAL API", windowLabel: "Límite diario (950 req/día)" },
-  the_odds_api: { title: "The Odds API v4", windowLabel: "Límite mensual (480 créditos/mes)" },
+  the_odds_api: {
+    title: "The Odds API v4",
+    windowLabel: "Límite mensual (480 créditos/mes, repartidos por días)",
+  },
 };
+
+const STATS_PROVIDER_NAMES: Record<string, string> = {
+  espn: "ESPN",
+  api_football: "API-Football",
+  goal_api: "GOAL API",
+};
+
+function MessageList({ items, tone }: { items: string[]; tone: "error" | "note" }) {
+  if (items.length === 0) return null;
+  const isError = tone === "error";
+  return (
+    <ul className="space-y-1.5">
+      {items.map((text) => (
+        <li
+          key={text}
+          className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+            isError
+              ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+              : "border-slate-700 bg-slate-950/70 text-slate-300"
+          }`}
+        >
+          {isError ? (
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-400" />
+          )}
+          <span>{text}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SyncStat({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+      <div className="text-[11px] uppercase tracking-wider text-slate-400">{label}</div>
+      <div className="font-mono text-sm font-bold text-slate-100 tabular-nums">{value}</div>
+    </div>
+  );
+}
+
+function LiveSyncPanel({ status }: { status: BotStatusOut }) {
+  const sync = status.live_sync;
+  const providerName = STATS_PROVIDER_NAMES[status.stats_provider] ?? status.stats_provider;
+  return (
+    <div className="rounded-xl border border-amber-500/30 bg-slate-900/90 p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="flex items-center gap-2 text-base font-bold text-slate-100">
+            <CloudDownload className="h-4 w-4 text-amber-300" />
+            Ingesta live · temporada {status.season}
+          </h2>
+          <p className="text-xs text-slate-400">
+            Partidos y estadísticas: {providerName}. Cuotas: The Odds API
+            {status.odds_api_key_configured ? "" : " (falta THE_ODDS_API_KEY en .env)"}
+            {status.player_props_enabled ? " · player props de casas de EE. UU" : ""}.
+          </p>
+        </div>
+        <span className="text-xs text-slate-400 tabular-nums">
+          {sync ? `Última ingesta: ${formatDateTime(sync.finished_at)}` : "Aún no se ha ejecutado"}
+        </span>
+      </div>
+
+      {sync ? (
+        <>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <SyncStat label="Partidos nuevos" value={sync.stats.matches_created} />
+            <SyncStat label="Partidos actualizados" value={sync.stats.matches_updated} />
+            <SyncStat label="Fichas con stats" value={sync.stats.match_details_fetched} />
+            <SyncStat label="Pendientes de stats" value={sync.stats.pending_match_details} />
+            <SyncStat label="Cuotas guardadas" value={sync.odds.snapshots_inserted} />
+            <SyncStat label="Cuotas de props" value={sync.odds.prop_snapshots_inserted} />
+            <SyncStat label="Créditos gastados" value={sync.odds.credits_spent} />
+            <SyncStat
+              label="Créditos restantes"
+              value={sync.odds.remaining_reported ?? "—"}
+            />
+          </div>
+          <MessageList items={[...sync.stats.errors, ...sync.odds.errors]} tone="error" />
+          <MessageList items={[...sync.stats.notes, ...sync.odds.notes]} tone="note" />
+        </>
+      ) : (
+        <MessageList
+          items={[
+            "La primera ingesta arranca unos segundos después de iniciar el backend. También puedes pulsar «Ejecutar Bot y Recalcular Ahora».",
+          ]}
+          tone="note"
+        />
+      )}
+    </div>
+  );
+}
 
 function QuotaBar({ quota }: { quota: ApiQuotaOut }) {
   const ratio = quota.limit > 0 ? Math.min(1, quota.used / quota.limit) : 0;
@@ -191,6 +290,9 @@ export function BotControlPage() {
   };
 
   const isLive = status?.data_mode === "live";
+  const liveHint =
+    "Para usar datos reales: pon DATA_MODE=live en .env y reinicia el backend. " +
+    "Los datos live se guardan en otra base de datos (football_quant_live.db), así que no se mezclan con los mock.";
 
   return (
     <div className="space-y-6">
@@ -278,7 +380,8 @@ export function BotControlPage() {
 
         <button
           type="button"
-          disabled={resetMockMutation.isPending}
+          disabled={resetMockMutation.isPending || isLive}
+          title={isLive ? "Solo disponible con DATA_MODE=mock" : undefined}
           onClick={() => resetMockMutation.mutate()}
           className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 text-sm font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-50 transition-colors"
         >
@@ -288,6 +391,12 @@ export function BotControlPage() {
             : "Resetear Datos Mock"}
         </button>
       </div>
+
+      {isLive && status ? (
+        <LiveSyncPanel status={status} />
+      ) : (
+        <MessageList items={[liveHint]} tone="note" />
+      )}
 
       {/* Quotas + Settings Form */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">

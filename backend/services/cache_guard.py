@@ -23,7 +23,17 @@ QUOTA_LIMITS: dict[str, tuple[str, int]] = {
     "api_football": ("daily", 95),
     "goal_api": ("daily", 950),
     "the_odds_api": ("monthly", 480),
+    # ESPN's public JSON API has no published quota; this soft cap just keeps us polite.
+    "espn": ("daily", 2000),
 }
+
+# Monthly quotas are paced: by day d of an N-day month at most limit * d / N credits may be
+# spent, so a busy first week cannot burn the whole month's free credits.
+PACED_PROVIDERS: frozenset[str] = frozenset({"the_odds_api"})
+
+# Last quota figure reported by each provider in its response headers (provider -> (remaining,
+# reported_at)). A key shared with other tools can run out before our own counter says so.
+_provider_reported_remaining: dict[str, tuple[int, datetime]] = {}
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -91,8 +101,44 @@ def check_cache_valid(
     return _ensure_utc(latest.expires_at) > datetime.now(timezone.utc)
 
 
+def _days_in_month(now: datetime) -> int:
+    first_next = (now.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return (first_next - timedelta(days=1)).day
+
+
+def paced_allowance(limit: int, now: datetime) -> int:
+    """Credits a paced monthly quota may have spent by the end of `now`'s day."""
+    utc_now = _ensure_utc(now)
+    return int(limit * utc_now.day / _days_in_month(utc_now))
+
+
+def record_provider_remaining(provider: str, remaining: int) -> None:
+    """Remember the remaining quota a provider reported in its response headers."""
+    _provider_reported_remaining[provider] = (int(remaining), datetime.now(timezone.utc))
+
+
+def provider_reported_remaining(provider: str) -> int | None:
+    """Remaining quota last reported by the provider within the current quota window."""
+    entry = _provider_reported_remaining.get(provider)
+    quota_spec = QUOTA_LIMITS.get(provider)
+    if entry is None or quota_spec is None:
+        return None
+    remaining, reported_at = entry
+    window_start = _quota_window_start(quota_spec[0], datetime.now(timezone.utc))
+    return remaining if reported_at >= window_start else None
+
+
+def reset_provider_reports() -> None:
+    """Forget provider-reported quotas (used by tests)."""
+    _provider_reported_remaining.clear()
+
+
 def can_spend_quota(db: Session, provider: str, credits: int = 1) -> bool:
-    """Verify whether spending `credits` stays within the provider's hard safety cap."""
+    """Verify whether spending `credits` stays within the provider's hard safety cap.
+
+    Monthly providers are also paced across the month, and a lower remaining figure
+    reported by the provider itself always wins over our own counter.
+    """
     if credits <= 0:
         return True
     quota_spec = QUOTA_LIMITS.get(provider)
@@ -100,7 +146,8 @@ def can_spend_quota(db: Session, provider: str, credits: int = 1) -> bool:
         return True
 
     period, limit = quota_spec
-    window_start = _quota_window_start(period, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    window_start = _quota_window_start(period, now)
     used = _credits_used_in_window(db, provider, window_start)
     if used + credits > limit:
         logger.warning(
@@ -113,7 +160,39 @@ def can_spend_quota(db: Session, provider: str, credits: int = 1) -> bool:
             limit,
         )
         return False
+
+    if period == "monthly" and provider in PACED_PROVIDERS:
+        allowance = paced_allowance(limit, now)
+        if used + credits > allowance:
+            logger.info(
+                "Pacing provider=%s: used=%d, requested=%d, allowance so far this month=%d. "
+                "Skipping the call until more of the month has passed.",
+                provider,
+                used,
+                credits,
+                allowance,
+            )
+            return False
+
+    reported = provider_reported_remaining(provider)
+    if reported is not None and reported < credits:
+        logger.warning(
+            "Provider %s reports only %d credits left; blocking the call.", provider, reported
+        )
+        return False
     return True
+
+
+def credits_used_this_month(db: Session, provider: str, endpoint_contains: str = "") -> int:
+    """Credits spent this calendar month for a provider, optionally for matching endpoints."""
+    window_start = _quota_window_start("monthly", datetime.now(timezone.utc))
+    query = db.query(func.coalesce(func.sum(ApiCacheLog.credits_used), 0)).filter(
+        ApiCacheLog.provider == provider,
+        ApiCacheLog.fetched_at >= window_start,
+    )
+    if endpoint_contains:
+        query = query.filter(ApiCacheLog.endpoint.contains(endpoint_contains))
+    return int(query.scalar() or 0)
 
 
 def log_api_call(
@@ -149,6 +228,9 @@ def get_quota_usage(db: Session) -> list[dict[str, Any]]:
         window_start = _quota_window_start(period, now)
         used = _credits_used_in_window(db, provider, window_start)
         remaining = max(0, limit - used)
+        reported = provider_reported_remaining(provider)
+        if reported is not None:
+            remaining = min(remaining, reported)
         usage.append(
             {
                 "provider": provider,
@@ -156,7 +238,7 @@ def get_quota_usage(db: Session) -> list[dict[str, Any]]:
                 "limit": limit,
                 "period": period,
                 "remaining": remaining,
-                "blocked": used >= limit,
+                "blocked": used >= limit or remaining <= 0,
             }
         )
     return usage

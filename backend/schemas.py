@@ -471,9 +471,11 @@ class BotSettingsOut(BaseModel):
 
 
 class BotSettingsUpdate(BaseModel):
-    """Partial update payload for quantitative engine and bankroll settings."""
+    """Partial update payload for quantitative engine and bankroll settings.
 
-    data_mode: Literal["mock", "live"] | None = None
+    The data mode is not editable here: it comes from DATA_MODE in the .env file.
+    """
+
     dixon_coles_rho: float | None = Field(default=None, ge=-0.5, le=0.5)
     bayesian_prior_n0: float | None = Field(default=None, ge=0.0, le=50.0)
     kelly_fraction: float | None = Field(default=None, gt=0.0, le=1.0)
@@ -497,10 +499,55 @@ class ApiQuotaOut(BaseModel):
     blocked: bool
 
 
+class LiveStatsSyncOut(BaseModel):
+    """Result of the last fixtures/stats ingestion (live mode)."""
+
+    provider: str
+    leagues: int = 0
+    teams_created: int = 0
+    matches_created: int = 0
+    matches_updated: int = 0
+    match_details_fetched: int = 0
+    player_stats_rows: int = 0
+    pending_match_details: int = 0
+    requests: int = 0
+    errors: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class LiveOddsSyncOut(BaseModel):
+    """Result of the last The Odds API ingestion (live mode)."""
+
+    snapshots_inserted: int = 0
+    events_matched: int = 0
+    events_unmatched: list[str] = Field(default_factory=list)
+    prop_events_fetched: int = 0
+    prop_snapshots_inserted: int = 0
+    credits_spent: int = 0
+    remaining_reported: int | None = None
+    errors: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class LiveSyncOut(BaseModel):
+    """Last live ingestion run (fixtures/stats + odds)."""
+
+    started_at: datetime
+    finished_at: datetime
+    season: str
+    stats: LiveStatsSyncOut
+    odds: LiveOddsSyncOut
+
+
 class BotStatusOut(BaseModel):
     """Overall system health, scheduler status, DB counts, and API quotas."""
 
     data_mode: str
+    stats_provider: str = "espn"
+    season: str = ""
+    odds_api_key_configured: bool = False
+    player_props_enabled: bool = False
+    live_sync: LiveSyncOut | None = None
     scheduler_running: bool
     scan_interval_minutes: int
     last_run_at: datetime | None = None

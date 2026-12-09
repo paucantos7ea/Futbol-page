@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -19,23 +20,29 @@ from backend.routers import (
     teams,
     value_bets,
 )
-from backend.services.bot_engine import start_scheduler, stop_scheduler
+from backend.services.bot_engine import purge_mock_data, start_scheduler, stop_scheduler
 from backend.services.seed_mock import seed_database
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize SQLite WAL DB, seed deterministic mock data if needed, and manage scheduler."""
+    """Initialize SQLite WAL DB, seed mock data or clean it out of live mode, start the bot."""
     init_db()
-    if settings.DATA_MODE.strip().lower() == "mock":
-        db = SessionLocal()
-        try:
-            if db.query(League).count() == 0:
-                seed_database(db)
-        finally:
-            db.close()
+    db = SessionLocal()
+    try:
+        if settings.is_live:
+            # Live data has its own SQLite file; drop mock rows if that file ever got them.
+            removed = purge_mock_data(db)
+            if removed:
+                logger.info("Live mode: removed %d mock leagues from the live database.", removed)
+        elif db.query(League).count() == 0:
+            seed_database(db)
+    finally:
+        db.close()
 
-    start_scheduler()
+    start_scheduler(run_immediately=settings.is_live)
     try:
         yield
     finally:

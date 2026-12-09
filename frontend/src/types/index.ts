@@ -363,7 +363,6 @@ export interface BotSettingsOut {
 }
 
 export interface BotSettingsUpdate {
-  data_mode?: "mock" | "live" | null;
   dixon_coles_rho?: number | null;
   bayesian_prior_n0?: number | null;
   kelly_fraction?: number | null;
@@ -385,8 +384,47 @@ export interface ApiQuotaOut {
   blocked: boolean;
 }
 
+export interface LiveStatsSyncOut {
+  provider: string;
+  leagues: number;
+  teams_created: number;
+  matches_created: number;
+  matches_updated: number;
+  match_details_fetched: number;
+  player_stats_rows: number;
+  pending_match_details: number;
+  requests: number;
+  errors: string[];
+  notes: string[];
+}
+
+export interface LiveOddsSyncOut {
+  snapshots_inserted: number;
+  events_matched: number;
+  events_unmatched: string[];
+  prop_events_fetched: number;
+  prop_snapshots_inserted: number;
+  credits_spent: number;
+  remaining_reported: number | null;
+  errors: string[];
+  notes: string[];
+}
+
+export interface LiveSyncOut {
+  started_at: string;
+  finished_at: string;
+  season: string;
+  stats: LiveStatsSyncOut;
+  odds: LiveOddsSyncOut;
+}
+
 export interface BotStatusOut {
   data_mode: string;
+  stats_provider: string;
+  season: string;
+  odds_api_key_configured: boolean;
+  player_props_enabled: boolean;
+  live_sync: LiveSyncOut | null;
   scheduler_running: boolean;
   scan_interval_minutes: number;
   last_run_at: string | null;

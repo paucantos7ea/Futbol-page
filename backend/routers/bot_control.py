@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from backend.config import settings
 from backend.database import get_db
 from backend.schemas import (
     ApiQuotaOut,
     BotSettingsOut,
     BotSettingsUpdate,
     BotStatusOut,
+    LiveSyncOut,
 )
 from backend.services.bot_engine import (
     get_db_counts,
+    get_last_live_sync,
     get_scheduler_state,
     get_settings_dict,
     recalculate_models_and_value_bets,
@@ -31,8 +34,14 @@ def _build_status(db: Session) -> BotStatusOut:
     sched = get_scheduler_state()
     counts = get_db_counts(db)
     quotas = [ApiQuotaOut(**q) for q in get_quota_usage(db)]
+    last_sync = get_last_live_sync()
     return BotStatusOut(
         data_mode=cfg["data_mode"],
+        stats_provider=settings.stats_provider,
+        season=settings.season_label,
+        odds_api_key_configured=bool(settings.THE_ODDS_API_KEY.strip()),
+        player_props_enabled=settings.odds_player_props_enabled,
+        live_sync=LiveSyncOut(**last_sync) if (settings.is_live and last_sync) else None,
         scheduler_running=sched["scheduler_running"],
         scan_interval_minutes=sched["scan_interval_minutes"],
         last_run_at=sched["last_run_at"],
@@ -81,5 +90,10 @@ def update_bot_settings(
 @router.post("/bot/reset-mock", response_model=BotStatusOut)
 def reset_mock_data(db: Session = Depends(get_db)) -> BotStatusOut:
     """Deterministically reset and re-seed the SQLite database with mock football data."""
+    if settings.is_live:
+        raise HTTPException(
+            status_code=409,
+            detail="Resetear datos mock solo está disponible con DATA_MODE=mock.",
+        )
     seed_database(db, force_reset=True)
     return _build_status(db)

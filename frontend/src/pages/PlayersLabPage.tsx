@@ -71,7 +71,7 @@ function CompareColumn({
             {player.name}
           </div>
           <div className="text-xs text-slate-400">
-            {player.team_name} · {player.position} · {player.age} años
+            {player.team_name} · {player.position}{player.age > 0 ? ` · ${player.age} años` : ""}
           </div>
         </div>
         <DistributionBadge dist={m.distribution_used} />
@@ -417,7 +417,7 @@ export function PlayersLabPage() {
                         {pl.name}
                       </div>
                       <div className="text-[11px] font-mono text-slate-500">
-                        {pl.position} · {pl.age} años
+                        {pl.position}{pl.age > 0 ? ` · ${pl.age} años` : ""}
                       </div>
                     </div>
                     {isP1 && (

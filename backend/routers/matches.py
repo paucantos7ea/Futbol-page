@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
 from backend.core.math_engine import evaluate_value, remove_vig
@@ -143,19 +144,13 @@ def get_match_detail(
             "expected_total_goals": pred.lambda_home + pred.lambda_away,
         }
 
+    # Oldest first so the latest capture (the closing line once the match has started) wins.
     snapshots = (
         db.query(OddsSnapshot)
-        .filter(OddsSnapshot.match_id == match.id, OddsSnapshot.is_closing_line.is_(False))
-        .order_by(OddsSnapshot.captured_at.asc())
+        .filter(OddsSnapshot.match_id == match.id)
+        .order_by(OddsSnapshot.captured_at.asc(), OddsSnapshot.id.asc())
         .all()
     )
-    if not snapshots:
-        snapshots = (
-            db.query(OddsSnapshot)
-            .filter(OddsSnapshot.match_id == match.id)
-            .order_by(OddsSnapshot.captured_at.asc())
-            .all()
-        )
 
     # Deduplicate latest snapshot per (bookmaker, market, line, player_id, selection)
     match_snaps: dict[tuple[str, str, float | None], dict[str, OddsSnapshot]] = defaultdict(dict)
@@ -218,41 +213,47 @@ def get_match_detail(
         for vb, player in vbs_rows
     ]
 
-    # Pre-match player prop projections
+    # Pre-match player prop projections. For a match already played only data from before its
+    # kickoff is used, so the projection is what the bot could have known at the time.
     cfg = get_settings_dict(db)
-    strengths = compute_team_strengths(db, league.id, n0=cfg["bayesian_prior_n0"])
+    cutoff = match.kickoff_utc if match.status != "SCHEDULED" else None
+    strengths = compute_team_strengths(
+        db, league.id, n0=cfg["bayesian_prior_n0"], before_dt=cutoff
+    )
     player_props_out: list[MatchPlayerPropProjection] = []
 
     if prop_snaps:
         prop_player_ids = sorted({pid for pid, _, _ in prop_snaps.keys()})
     else:
-        # Fallback: project top 3 attacking/midfield players per side
-        prop_player_ids = [
-            p.id
-            for p in db.query(Player)
-            .filter(
-                Player.team_id.in_([home_team.id, away_team.id]),
-                Player.position.in_(["FWD", "MID"]),
+        # Fallback: the 3 attacking/midfield players per side with most recent shots
+        prop_player_ids = []
+        for side_team_id in (home_team.id, away_team.id):
+            shots_query = (
+                db.query(Player.id, func.coalesce(func.sum(PlayerMatchStat.shots), 0))
+                .outerjoin(PlayerMatchStat, PlayerMatchStat.player_id == Player.id)
+                .filter(Player.team_id == side_team_id, Player.position.in_(["FWD", "MID"]))
+                .group_by(Player.id)
+                .order_by(func.coalesce(func.sum(PlayerMatchStat.shots), 0).desc(), Player.id.asc())
+                .limit(3)
             )
-            .order_by(Player.id.asc())
-            .all()
-        ][:6]
+            prop_player_ids.extend(pid for pid, _ in shots_query.all())
 
     players_map = {
         p.id: p for p in db.query(Player).filter(Player.id.in_(prop_player_ids)).all()
     }
     team_name_map = {home_team.id: home_team.name, away_team.id: away_team.name}
 
-    stat_rows = (
+    stat_query = (
         db.query(PlayerMatchStat, Match.kickoff_utc)
         .join(Match, PlayerMatchStat.match_id == Match.id)
         .filter(
             PlayerMatchStat.player_id.in_(prop_player_ids),
             Match.status == "FINISHED",
         )
-        .order_by(Match.kickoff_utc.desc())
-        .all()
     )
+    if cutoff is not None:
+        stat_query = stat_query.filter(Match.kickoff_utc < cutoff)
+    stat_rows = stat_query.order_by(Match.kickoff_utc.desc()).all()
     history_by_player: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for st, k_utc in stat_rows:
         if len(history_by_player[st.player_id]) < 20:
