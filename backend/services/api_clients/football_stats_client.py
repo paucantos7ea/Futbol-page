@@ -25,7 +25,7 @@ from backend.services.api_clients.ingest_utils import (
     upsert_league,
     upsert_team,
 )
-from backend.services.cache_guard import TTL_LEAGUES_SQUADS, TTL_MATCHES_STATS
+from backend.services.cache_guard import TTL_LEAGUES_SQUADS, TTL_MATCHES_STATS, can_spend_quota
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +374,13 @@ class FootballStatsClient(BaseFootballClient):
         done = 0
         for start in range(0, len(fixture_ids), API_FOOTBALL_IDS_PER_REQUEST):
             if done >= budget:
+                break
+            # Stats can wait a day; the fixture list (results, kick-off changes) cannot.
+            if not can_spend_quota(db, self.provider, credits=1 + API_FOOTBALL_DAILY_RESERVE):
+                report.notes.append(
+                    f"API-Football: se guardan {API_FOOTBALL_DAILY_RESERVE} peticiones del día "
+                    "para refrescar el calendario; las stats que faltan siguen mañana."
+                )
                 break
             chunk = fixture_ids[start : start + API_FOOTBALL_IDS_PER_REQUEST]
             result = self._guarded_request(

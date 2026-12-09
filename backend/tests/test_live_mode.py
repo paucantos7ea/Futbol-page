@@ -634,6 +634,26 @@ def test_api_football_uses_current_season_and_batches_details(db: Session, monke
     assert len(stats) == 1 and stats[0].shots == 4 and stats[0].minutes_played == 75
 
 
+def test_api_football_keeps_a_daily_reserve_for_the_fixture_list(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.services.api_clients.football_stats_client import API_FOOTBALL_DAILY_RESERVE
+    from backend.services.cache_guard import QUOTA_LIMITS
+
+    monkeypatch.setattr(settings, "API_FOOTBALL_KEY", "test-key")
+    limit = QUOTA_LIMITS["api_football"][1]
+    # Earlier today: everything but the two fixture-list calls and the reserve was spent.
+    log_api_call(db, "api_football", "/earlier", "h", limit - API_FOOTBALL_DAILY_RESERVE - 2, 200, 0)
+    calls: list[httpx.Request] = []
+    report = SyncReport(provider="api_football")
+    with FootballStatsClient("api_football", transport=make_api_football_transport(calls)) as client:
+        client.sync(db, report)
+
+    assert [c for c in calls if "season" in c.url.params]  # results still refreshed
+    assert not [c for c in calls if "ids" in c.url.params]  # stats wait for tomorrow
+    assert any("peticiones del día" in note for note in report.notes)
+
+
 def test_api_football_free_plan_season_error_is_explained(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "API_FOOTBALL_KEY", "test-key")
     calls: list[httpx.Request] = []
