@@ -26,6 +26,7 @@ from backend.models import (
     BotSetting,
     League,
     Match,
+    ModelPrediction,
     PaperBet,
     Player,
     PlayerMatchStat,
@@ -311,8 +312,8 @@ def test_match_page_props_match_the_radar(demo: tuple[TestClient, sessionmaker])
         )
         assert prop["best_odd"] == vb["bookie_odd"]
         assert prop["best_bookmaker"] == vb["bookmaker"]
-        assert abs(prop["prob_bot_over"] - vb["prob_bot"]) < DRIFT_TOL
-        assert abs(prop["ev"] - vb["ev"]) < DRIFT_TOL
+        assert abs(prop["prob_bot_over"] - vb["prob_bot"]) < TOL
+        assert abs(prop["ev"] - vb["ev"]) < TOL
 
 
 def test_players_lab_projection_equals_match_page(demo: tuple[TestClient, sessionmaker]) -> None:
@@ -334,8 +335,8 @@ def test_players_lab_projection_equals_match_page(demo: tuple[TestClient, sessio
             for p in detail["player_props"]
             if p["player_id"] == vb["player_id"] and p["market"] == vb["market"] and p["line"] == vb["line"]
         )
-        assert abs(lab["model"]["prob_over"] - prop["prob_over"]) < DRIFT_TOL
-        assert abs(lab["model"]["mean_adj"] - prop["mean_adj"]) < DRIFT_TOL
+        assert abs(lab["model"]["prob_over"] - prop["prob_over"]) < TOL
+        assert abs(lab["model"]["mean_adj"] - prop["mean_adj"]) < TOL
         assert lab["model"]["model_matches"] == prop["model_matches"]
         checked += 1
     assert checked > 0
@@ -742,3 +743,72 @@ def test_migrate_db_adds_columns_to_old_databases(tmp_path: Path) -> None:
     # Idempotent.
     assert migrate_db(engine) == []
     engine.dispose()
+
+
+def test_near_certain_match_market_is_not_priced(demo: tuple[TestClient, sessionmaker]) -> None:
+    client, session_factory = demo
+    scheduled = client.get("/api/matches", params={"status": "SCHEDULED"}).json()
+    match_id = scheduled[0]["id"]
+    with session_factory() as db:
+        pred = (
+            db.query(ModelPrediction)
+            .filter(ModelPrediction.match_id == match_id)
+            .order_by(ModelPrediction.calculated_at.desc(), ModelPrediction.id.desc())
+            .first()
+        )
+        assert pred is not None
+        orig = (pred.prob_home, pred.prob_draw, pred.prob_away)
+        pred.prob_home = 0.997
+        pred.prob_draw = 0.002
+        pred.prob_away = 0.001
+        db.commit()
+    try:
+        detail = client.get(f"/api/matches/{match_id}").json()
+        cards_1x2 = {c["selection"]: c for c in detail["market_cards"] if c["market"] == "1X2"}
+        for sel in ("HOME", "DRAW", "AWAY"):
+            assert cards_1x2[sel]["best_odd"] is None
+            assert cards_1x2[sel]["best_bookmaker"] is None
+            assert cards_1x2[sel]["ev"] is None
+    finally:
+        with session_factory() as db:
+            pred = (
+                db.query(ModelPrediction)
+                .filter(ModelPrediction.match_id == match_id)
+                .order_by(ModelPrediction.calculated_at.desc(), ModelPrediction.id.desc())
+                .first()
+            )
+            assert pred is not None
+            pred.prob_home, pred.prob_draw, pred.prob_away = orig
+            db.commit()
+
+
+def test_void_paper_bet_does_not_dilute_roi(demo: tuple[TestClient, sessionmaker]) -> None:
+    client, session_factory = demo
+    before = client.get("/api/paper-bets/metrics").json()
+    finished = client.get("/api/matches", params={"status": "FINISHED"}).json()[0]
+    with session_factory() as db:
+        bet = PaperBet(
+            match_id=finished["id"],
+            market="PLAYER_SHOTS",
+            selection="OVER",
+            line=1.5,
+            bookmaker="DraftKings",
+            odd_taken=2.0,
+            prob_bot=0.55,
+            stake_units=10.0,
+            status="VOID",
+            profit_units=0.0,
+            settled_at=datetime.now(timezone.utc),
+        )
+        db.add(bet)
+        db.commit()
+        void_id = bet.id
+    try:
+        after = client.get("/api/paper-bets/metrics").json()
+        assert after["voids"] == before["voids"] + 1
+        assert abs(after["total_staked"] - before["total_staked"]) < TOL
+        assert abs(after["roi_yield_pct"] - before["roi_yield_pct"]) < TOL
+    finally:
+        with session_factory() as db:
+            db.query(PaperBet).filter(PaperBet.id == void_id).delete()
+            db.commit()

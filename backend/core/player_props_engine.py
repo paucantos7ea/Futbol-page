@@ -133,31 +133,54 @@ def predict_player_prop(
             positive_mins.append((val, mins))
 
     if qualifying:
+        n = len(qualifying)
+        raw_vals = [v for v, _ in qualifying]
+        raw_mean = sum(raw_vals) / n
+        raw_var = (
+            (sum((v - raw_mean) ** 2 for v in raw_vals) / (n - 1))
+            if n >= 2
+            else raw_mean
+        )
         if exp_mins is not None:
-            avg_minutes = sum(m for _, m in qualifying) / len(qualifying)
+            avg_minutes = sum(m for _, m in qualifying) / n
             scale = (exp_mins / avg_minutes) if avg_minutes > 0.0 else 1.0
-            values = [v * scale for v, _ in qualifying]
         else:
-            values = [v for v, _ in qualifying]
+            scale = 1.0
+        sample_mean = raw_mean * scale
+        if raw_var > raw_mean:
+            sample_variance = scale * raw_mean + (scale ** 2) * (raw_var - raw_mean)
+        else:
+            sample_variance = scale * raw_var
     elif positive_mins:
+        n = len(positive_mins)
         target_mins = exp_mins if exp_mins is not None else 75.0
-        values = [v * (target_mins / m) for v, m in positive_mins]
+        total_m = sum(m for _, m in positive_mins)
+        total_v = sum(v for v, _ in positive_mins)
+        hat_lam = (total_v / total_m) if total_m > 0.0 else 0.0
+        sample_mean = hat_lam * target_mins
+        if n >= 2 and hat_lam > 0.0:
+            exp_counts = [hat_lam * m for _, m in positive_mins]
+            sq_resid = sum((v - mu_i) ** 2 for (v, _), mu_i in zip(positive_mins, exp_counts))
+            sum_mu = sum(exp_counts)
+            sum_mu2 = sum(mu_i * mu_i for mu_i in exp_counts)
+            excess = (n / (n - 1)) * sq_resid - sum_mu
+            if excess > 0.0 and sum_mu2 > 0.0:
+                alpha = excess / sum_mu2
+                sample_variance = sample_mean + alpha * (sample_mean ** 2)
+            else:
+                fano = ((n / (n - 1)) * sq_resid) / sum_mu
+                sample_variance = sample_mean * fano
+        else:
+            sample_variance = sample_mean
     else:
-        values = []
-
-    n = len(values)
-    if n == 0:
+        n = 0
         sample_mean = 0.0
         sample_variance = 0.0
+
+    if n == 0:
         mu = lg_avg if lg_avg is not None else 0.0
         var = mu
     else:
-        sample_mean = sum(values) / n
-        if n >= 2:
-            sample_variance = sum((v - sample_mean) ** 2 for v in values) / (n - 1)
-        else:
-            sample_variance = sample_mean
-
         mu = sample_mean
         var = sample_variance
 

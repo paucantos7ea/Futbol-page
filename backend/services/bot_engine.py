@@ -288,7 +288,12 @@ def compute_team_strengths(
         query = query.filter(Match.kickoff_utc < before_dt)
 
     finished_matches = query.order_by(Match.kickoff_utc.asc()).all()
-    ref_time = _ensure_utc(before_dt) if before_dt is not None else datetime.now(timezone.utc)
+    if before_dt is not None:
+        ref_time = _ensure_utc(before_dt)
+    elif finished_matches:
+        ref_time = max(_ensure_utc(m.kickoff_utc) for m in finished_matches)
+    else:
+        ref_time = datetime.now(timezone.utc)
 
     if finished_matches:
         league_home_avg = max(
@@ -624,7 +629,10 @@ def _compute_consensus_novig(
         odds_seq = [sel_map[sel].odd_decimal for sel in expected_selections]
         if any(o <= 1.0 for o in odds_seq):
             continue
-        vig_res = remove_vig(odds_seq, method="power")
+        try:
+            vig_res = remove_vig(odds_seq, method="power")
+        except ValueError:
+            continue
         for sel, fair_p in zip(expected_selections, vig_res["fair_probs"]):
             prob_sums[sel] += fair_p
         margins.append(float(vig_res["margin"]))
@@ -1059,7 +1067,7 @@ def _recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             model_probs: dict[str, float] = {}
             for sel in expected_sels:
                 raw_prob = _prediction_prob_for_selection(pred, market, sel)
-                if raw_prob is not None:
+                if raw_prob is not None and NEAR_CERTAIN_PROB < raw_prob < 1.0 - NEAR_CERTAIN_PROB:
                     model_probs[sel] = raw_prob
 
             _scan_selections(

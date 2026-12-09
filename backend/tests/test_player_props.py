@@ -140,6 +140,38 @@ class TestPredictPlayerProp:
         assert abs(res["sample_mean"] - 3.0) < TOL
         assert abs(res["mean_adj"] - (3.0 * 1.2 * 1.1)) < TOL
 
+    def test_poisson_count_variance_scales_linearly_not_quadratically(self) -> None:
+        # Sub averaging 15 min with raw_mean == raw_var == 1.0 (equidispersed Poisson).
+        # Scaling to 75 min (scale = 5.0) must give sample_mean == sample_variance == 5.0 (Poisson),
+        # NOT 25.0 (quadratic scaling bug).
+        records = [
+            {"shots": 0, "minutes_played": 15},
+            {"shots": 0, "minutes_played": 15},
+            {"shots": 2, "minutes_played": 15},
+            {"shots": 2, "minutes_played": 15},
+        ]
+        # Construct exact equidispersed sample: mean=1.0, var=(1+1+1+1)/3? Wait: [0,0,1,1,1,1,2,2] -> mean=1, var=4/7;
+        # For exact mean=1.0, var=1.0: [0, 0, 0, 2, 2, 2]? var = 6/5=1.2. With [0, 1, 1, 2]: mean=1, var=2/3.
+        # Use [0, 0, 2, 2] -> raw_mean=1.0, raw_var=4/3=1.333333..., excess=1/3.
+        # Under true Poisson-Gamma law: scaled_var = 5*1.0 + 25*(4/3 - 1.0) = 5 + 25/3 = 13.3333... (NOT 25*4/3 = 33.3333!)
+        res_od = predict_player_prop(records, stat_key="shots", expected_minutes=75.0, min_minutes=45)
+        assert abs(res_od["sample_mean"] - 5.0) < TOL
+        assert abs(res_od["sample_variance"] - (5.0 + 25.0 * (4.0 / 3.0 - 1.0))) < TOL
+
+        # Exact equidispersed sample on 15-min starts (min_minutes=10): mean=1.0, var=1.0 via [0, 0, 1, 1, 3]? sum=5, mean=1, sq=1+1+0+0+4=6, var=6/4=1.5
+        # Use 5-match sample [0, 0, 1, 2, 2] -> sum=5, mean=1.0, sq=1+1+0+1+1=4, var=4/4=1.0!
+        eq_records = [
+            {"shots": 0, "minutes_played": 15},
+            {"shots": 0, "minutes_played": 15},
+            {"shots": 1, "minutes_played": 15},
+            {"shots": 2, "minutes_played": 15},
+            {"shots": 2, "minutes_played": 15},
+        ]
+        res_eq = predict_player_prop(eq_records, stat_key="shots", expected_minutes=75.0, min_minutes=10)
+        assert abs(res_eq["sample_mean"] - 5.0) < TOL
+        assert abs(res_eq["sample_variance"] - 5.0) < TOL
+        assert res_eq["distribution_used"] == "poisson"
+
     def test_invalid_prop_inputs_raise(self) -> None:
         with pytest.raises(ValueError):
             predict_player_prop([], stat_key="")

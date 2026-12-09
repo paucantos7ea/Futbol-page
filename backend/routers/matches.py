@@ -207,8 +207,6 @@ def get_match_detail(
             prop_snaps[(snap.player_id, snap.market, snap.line)].append(snap)
 
     odds_comparison: list[BookmakerOddsComparison] = []
-    novig_1x2_acc: dict[str, list[float]] = defaultdict(list)
-    sharp_1x2: dict[str, float] | None = None
 
     for (bookie, market, line_val), sel_map in sorted(
         match_snaps.items(), key=lambda x: (x[0][1], str(x[0][2]), x[0][0])
@@ -224,10 +222,6 @@ def get_match_detail(
                 vig_pct = float(vig_res["margin"]) * 100.0
                 for sel, fp in zip(expected, vig_res["fair_probs"]):
                     fair_dict[sel] = fp
-                    if market == "1X2":
-                        novig_1x2_acc[sel].append(fp)
-                if market == "1X2" and bookie in SHARP_BOOKMAKERS:
-                    sharp_1x2 = dict(fair_dict)
 
         odds_comparison.append(
             BookmakerOddsComparison(
@@ -261,8 +255,11 @@ def get_match_detail(
                 if p_model is None:
                     continue
                 fair_market = reference.get(sel)
+                near_certain = (
+                    p_model <= NEAR_CERTAIN_PROB or p_model >= 1.0 - NEAR_CERTAIN_PROB
+                )
                 prob_bot = blended_probability(p_model, fair_market, cfg["model_weight"])
-                best = best_prices.get(sel)
+                best = None if near_certain else best_prices.get(sel)
                 market_cards.append(
                     MatchMarketCardOut(
                         market=market,
@@ -302,14 +299,18 @@ def get_match_detail(
             )
 
     # Same market reference as the radar: Pinnacle's no-vig line, else the consensus.
-    market_novig_1x2: dict[str, float] | None = sharp_1x2
-    if market_novig_1x2 is None and all(
-        sel in novig_1x2_acc for sel in ("HOME", "DRAW", "AWAY")
-    ):
-        market_novig_1x2 = {
-            sel: sum(novig_1x2_acc[sel]) / len(novig_1x2_acc[sel])
-            for sel in ("HOME", "DRAW", "AWAY")
-        }
+    market_novig_1x2: dict[str, float] | None = None
+    snaps_1x2 = [
+        s
+        for (_bookie, market, _line), sel_map in match_snaps.items()
+        if market == "1X2"
+        for s in sel_map.values()
+        if s.odd_decimal > 1.0
+    ]
+    if snaps_1x2:
+        ref_1x2, _ = market_reference_novig(snaps_1x2, ("HOME", "DRAW", "AWAY"))
+        if ref_1x2:
+            market_novig_1x2 = ref_1x2
 
     # Match value bets
     vbs_rows = (

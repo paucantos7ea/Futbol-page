@@ -74,6 +74,8 @@ def remove_vig(odds: Sequence[float], method: str = "power") -> dict[str, Any]:
 
         raw_probs = [p ** k for p in inv_odds]
         total = sum(raw_probs)
+        if total <= 0.0:
+            raise ValueError("Degenerate odds caused zero total probability")
         fair_probs = [p / total for p in raw_probs]
     elif method == "multiplicative":
         k = 1.0
@@ -83,7 +85,7 @@ def remove_vig(odds: Sequence[float], method: str = "power") -> dict[str, Any]:
     else:
         raise ValueError(f"Unknown vig removal method: {method!r}")
 
-    fair_odds = [1.0 / p for p in fair_probs]
+    fair_odds = [(1.0 / p) if p > 0.0 else float("inf") for p in fair_probs]
     return {
         "overround": overround,
         "margin": margin,
@@ -259,7 +261,7 @@ def football_poisson_model(
         rho_used = rho_f
 
     max_lam = max(lh, la, 0.0)
-    max_goals = max(12, int(max_lam + 7.0 * math.sqrt(max_lam)) + 5)
+    max_goals = max(20, int(max_lam + 10.0 * math.sqrt(max_lam)) + 10)
 
     px = [poisson_pmf(h, lh) for h in range(max_goals + 1)]
     py = [poisson_pmf(a, la) for a in range(max_goals + 1)]

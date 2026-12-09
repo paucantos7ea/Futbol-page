@@ -18,6 +18,7 @@ from backend.core.math_engine import (
     bayesian_shrinkage,
     blend_with_market,
     dixon_coles_rho_bounds,
+    dixon_coles_tau,
     elo_expected_score,
     elo_goal_multiplier,
     elo_update,
@@ -67,6 +68,12 @@ class TestRemoveVig:
         assert 0.0 < arb["power_k"] < 1.0
         assert abs(sum(arb["fair_probs"]) - 1.0) < TOL
         assert abs(arb["fair_probs"][0] - 0.5) < TOL
+
+    def test_extreme_longshot_underflow_does_not_raise_zero_division(self) -> None:
+        res = remove_vig([1.01, 1.01, 100000.0], method="power")
+        assert abs(sum(res["fair_probs"]) - 1.0) < TOL
+        assert all(math.isfinite(p) for p in res["fair_probs"])
+        assert res["fair_odds"][2] == float("inf") or res["fair_odds"][2] > 1.0
 
     @pytest.mark.parametrize(
         "bad_odds",
@@ -192,6 +199,23 @@ class TestFootballPoissonModel:
                 btts_num += px[h] * py[a] * tau
 
         assert abs(model["prob_btts_yes"] - btts_num) < TOL
+
+    def test_high_lambda_ou_and_btts_precision_within_tol(self) -> None:
+        lh, la, rho = 5.0, 5.0, -0.02
+        model = football_poisson_model(lh, la, rho=rho)
+        k_ref = model["max_goals"]
+        px = [poisson_pmf(h, lh) for h in range(k_ref + 1)]
+        py = [poisson_pmf(a, la) for a in range(k_ref + 1)]
+        under_25_num = sum(
+            px[h] * py[a] * (dixon_coles_tau(h, a, lh, la, rho) if (h <= 1 and a <= 1) else 1.0)
+            for h in range(3)
+            for a in range(3)
+            if h + a <= 2
+        )
+        assert abs(model["prob_under_25"] - under_25_num) < TOL
+        # Check exact tail mass < 1e-12
+        total_mass = sum(px[h] * py[a] for h in range(k_ref + 1) for a in range(k_ref + 1))
+        assert abs(1.0 - total_mass) < TOL
 
     def test_rho_bounds_raise_and_clamp(self) -> None:
         lh, la = 2.5, 2.0

@@ -110,12 +110,17 @@ def get_paper_bet_metrics(db: Session = Depends(get_db)) -> PaperBetMetricsOut:
     voids = sum(1 for b, _, _, _ in settled_rows if b.status == "VOID")
     settled_bets = len(settled_rows)
 
-    profits = [b.profit_units for b, _, _, _ in settled_rows]
-    stakes = [b.stake_units for b, _, _, _ in settled_rows]
+    decided_rows = [
+        (b, m, ht, at)
+        for b, m, ht, at in settled_rows
+        if b.status in {"WON", "LOST"}
+    ]
+    profits = [b.profit_units for b, _, _, _ in decided_rows]
+    stakes = [b.stake_units for b, _, _, _ in decided_rows]
     statuses = [b.status for b, _, _, _ in settled_rows]
 
     total_staked = sum(stakes)
-    net_profit_units = sum(profits)
+    net_profit_units = sum(b.profit_units for b, _, _, _ in settled_rows)
     current_bankroll = initial_bankroll + net_profit_units
     net_profit_pct = (net_profit_units / initial_bankroll * 100.0) if initial_bankroll > 0.0 else 0.0
 
@@ -207,9 +212,10 @@ def get_paper_bet_metrics(db: Session = Depends(get_db)) -> PaperBetMetricsOut:
     market_breakdown: list[MarketPerformanceOut] = []
     for cat in ("1X2", "Totals", "BTTS", "Player Props"):
         c_bets = cat_buckets.get(cat, [])
+        c_decided = [b for b in c_bets if b.status in {"WON", "LOST"}]
         c_wins = sum(1 for b in c_bets if b.status == "WON")
-        c_staked = sum(b.stake_units for b in c_bets)
-        c_profit = sum(b.profit_units for b in c_bets)
+        c_staked = sum(b.stake_units for b in c_decided)
+        c_profit = sum(b.profit_units for b in c_decided)
         market_breakdown.append(
             MarketPerformanceOut(
                 category=cat,
@@ -217,7 +223,7 @@ def get_paper_bet_metrics(db: Session = Depends(get_db)) -> PaperBetMetricsOut:
                 wins=c_wins,
                 staked=c_staked,
                 profit=c_profit,
-                roi_pct=compute_roi_yield([b.profit_units for b in c_bets], [b.stake_units for b in c_bets]),
+                roi_pct=compute_roi_yield([b.profit_units for b in c_decided], [b.stake_units for b in c_decided]),
                 hit_rate_pct=compute_hit_rate([b.status for b in c_bets]),
             )
         )
