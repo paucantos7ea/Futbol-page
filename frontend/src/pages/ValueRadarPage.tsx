@@ -328,7 +328,8 @@ export function ValueRadarPage() {
             Radar de Value Bets (EV+)
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Detección cuantitativa de valor esperado positivo frente a cuotas de casas de apuestas y línea No-Vig.
+            Mejor cuota por selección que supera la línea No-Vig de referencia (Pinnacle) y con EV positivo según la
+            probabilidad del bot (mezcla del modelo con el mercado).
           </p>
         </div>
       </div>

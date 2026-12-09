@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.core.math_engine import (
     bayesian_shrinkage,
+    blend_with_market,
     evaluate_value,
     expected_goals_lambdas,
     football_poisson_model,
@@ -48,9 +49,15 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "kelly_fraction": "0.25",
     "max_stake_pct": "0.05",
     "min_ev_threshold": "0.03",
+    "max_ev_cap": "0.25",
+    "model_weight": "0.35",
+    "require_market_edge": "true",
     "virtual_bankroll_initial": "100.0",
     "auto_paper_bet_enabled": "false",
 }
+
+# Sharp bookmakers whose no-vig line is used as the market reference when available.
+SHARP_BOOKMAKERS: tuple[str, ...] = ("Pinnacle",)
 
 PLAYER_PROP_MARKET_STAT: dict[str, str] = {
     "PLAYER_SHOTS": "shots",
@@ -95,6 +102,10 @@ def get_settings_dict(db: Session) -> dict[str, Any]:
         "kelly_fraction": float(merged["kelly_fraction"]),
         "max_stake_pct": float(merged["max_stake_pct"]),
         "min_ev_threshold": float(merged["min_ev_threshold"]),
+        "max_ev_cap": float(merged["max_ev_cap"]),
+        "model_weight": float(merged["model_weight"]),
+        "require_market_edge": str(merged["require_market_edge"]).strip().lower()
+        in {"1", "true", "yes", "on"},
         "virtual_bankroll_initial": float(merged["virtual_bankroll_initial"]),
         "auto_paper_bet_enabled": str(merged["auto_paper_bet_enabled"]).strip().lower()
         in {"1", "true", "yes", "on"},
@@ -382,6 +393,37 @@ def _compute_consensus_novig(
     )
 
 
+def _market_reference_novig(
+    snapshots: list[OddsSnapshot],
+    expected_selections: tuple[str, ...],
+) -> tuple[dict[str, float], float]:
+    """Return the market reference no-vig probabilities and the average market margin.
+
+    The reference is the sharp bookmaker's no-vig line (Pinnacle) when it prices the full
+    market, and the consensus of all bookmakers otherwise. The margin is always the average
+    across every bookmaker, so the confidence score reflects the whole market.
+    """
+    consensus, avg_margin = _compute_consensus_novig(snapshots, expected_selections)
+    sharp_snaps = [s for s in snapshots if s.bookmaker in SHARP_BOOKMAKERS]
+    if sharp_snaps:
+        sharp, _ = _compute_consensus_novig(sharp_snaps, expected_selections)
+        if sharp:
+            return sharp, avg_margin
+    return consensus, avg_margin
+
+
+def _best_price_by_selection(snapshots: list[OddsSnapshot]) -> dict[str, OddsSnapshot]:
+    """Keep only the best available decimal odd per selection (ties broken by bookmaker name)."""
+    best: dict[str, OddsSnapshot] = {}
+    for snap in sorted(snapshots, key=lambda s: s.bookmaker):
+        if snap.odd_decimal <= 1.0:
+            continue
+        prev = best.get(snap.selection)
+        if prev is None or snap.odd_decimal > prev.odd_decimal:
+            best[snap.selection] = snap
+    return best
+
+
 def _load_player_history(
     db: Session,
     player_ids: list[int],
@@ -536,6 +578,9 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
     kelly_fraction = cfg["kelly_fraction"]
     max_stake_pct = cfg["max_stake_pct"]
     min_ev = cfg["min_ev_threshold"]
+    max_ev_cap = cfg["max_ev_cap"]
+    model_weight = cfg["model_weight"]
+    require_market_edge = cfg["require_market_edge"]
     bankroll_initial = cfg["virtual_bankroll_initial"]
     auto_bet = cfg["auto_paper_bet_enabled"]
     now = datetime.now(timezone.utc)
@@ -647,6 +692,69 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
 
     created_vbs: list[ValueBet] = []
 
+    def _scan_selections(
+        match_id: int,
+        player_id: int | None,
+        market: str,
+        line_val: float | None,
+        group_snaps: list[OddsSnapshot],
+        expected_sels: tuple[str, ...],
+        model_probs: dict[str, float],
+        sample_size: int,
+    ) -> None:
+        """Blend model with the market reference and publish best-price picks inside the EV band."""
+        reference_novig, avg_margin = _market_reference_novig(group_snaps, expected_sels)
+        for selection, snap in _best_price_by_selection(group_snaps).items():
+            raw_prob = model_probs.get(selection)
+            if raw_prob is None:
+                continue
+            p_model = _clamp_prob(raw_prob)
+            fair_mkt = reference_novig.get(selection)
+            if fair_mkt is not None:
+                fair_mkt = _clamp_prob(fair_mkt)
+                p_bot = blend_with_market(p_model, fair_mkt, model_weight)
+            else:
+                p_bot = p_model
+
+            ev_data = evaluate_value(
+                prob_bot=p_bot,
+                bookie_odd=snap.odd_decimal,
+                fair_prob_market=fair_mkt,
+                kelly_fraction=kelly_fraction,
+                max_stake=max_stake_pct,
+                sample_size=sample_size,
+                market_margin=avg_margin,
+                model_prob=p_model,
+            )
+            # Above max_ev_cap the "edge" is far more likely a model error or a stale line.
+            if not (min_ev <= ev_data["ev"] <= max_ev_cap):
+                continue
+            # Market confirmation: the price must also beat the reference no-vig fair odd
+            # (without a complete reference market there is nothing to confirm against).
+            if require_market_edge and (fair_mkt is None or fair_mkt * snap.odd_decimal <= 1.0):
+                continue
+            vb = ValueBet(
+                match_id=match_id,
+                player_id=player_id,
+                market=market,
+                selection=selection,
+                line=line_val,
+                bookmaker=snap.bookmaker,
+                bookie_odd=snap.odd_decimal,
+                prob_bot=p_bot,
+                fair_odd_bot=ev_data["fair_odd_bot"],
+                fair_prob_market_novig=fair_mkt,
+                ev=ev_data["ev"],
+                edge_vs_bookie=ev_data["edge_vs_bookie"],
+                edge_vs_market=ev_data["edge_vs_market"],
+                kelly_full=ev_data["kelly_full"],
+                suggested_virtual_stake=ev_data["suggested_virtual_stake"] * bankroll_initial,
+                confidence_score=ev_data["confidence_score"],
+                created_at=now,
+            )
+            db.add(vb)
+            created_vbs.append(vb)
+
     for (match_id, market, line_val, player_id), group_snaps in grouped_groups.items():
         match = scheduled_map.get(match_id)
         if match is None:
@@ -658,54 +766,20 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             if pred is None:
                 continue
             expected_sels = MATCH_MARKET_EXPECTED_SELECTIONS[market]
-            consensus_novig, avg_margin = _compute_consensus_novig(group_snaps, expected_sels)
 
             h_sample = int(strengths.get("teams", {}).get(match.home_team_id, {}).get("sample_size", 15))
             a_sample = int(strengths.get("teams", {}).get(match.away_team_id, {}).get("sample_size", 15))
             sample_size = min(h_sample, a_sample) if (h_sample and a_sample) else 15
 
-            for snap in group_snaps:
-                if snap.odd_decimal <= 1.0:
-                    continue
-                raw_prob = _prediction_prob_for_selection(pred, market, snap.selection)
-                if raw_prob is None:
-                    continue
-                p_bot = _clamp_prob(raw_prob)
-                fair_mkt = consensus_novig.get(snap.selection)
-                if fair_mkt is not None:
-                    fair_mkt = _clamp_prob(fair_mkt)
+            model_probs: dict[str, float] = {}
+            for sel in expected_sels:
+                raw_prob = _prediction_prob_for_selection(pred, market, sel)
+                if raw_prob is not None:
+                    model_probs[sel] = raw_prob
 
-                ev_data = evaluate_value(
-                    prob_bot=p_bot,
-                    bookie_odd=snap.odd_decimal,
-                    fair_prob_market=fair_mkt,
-                    kelly_fraction=kelly_fraction,
-                    max_stake=max_stake_pct,
-                    sample_size=sample_size,
-                    market_margin=avg_margin,
-                )
-                if ev_data["ev"] >= min_ev:
-                    vb = ValueBet(
-                        match_id=match_id,
-                        player_id=None,
-                        market=market,
-                        selection=snap.selection,
-                        line=line_val,
-                        bookmaker=snap.bookmaker,
-                        bookie_odd=snap.odd_decimal,
-                        prob_bot=p_bot,
-                        fair_odd_bot=ev_data["fair_odd_bot"],
-                        fair_prob_market_novig=fair_mkt,
-                        ev=ev_data["ev"],
-                        edge_vs_bookie=ev_data["edge_vs_bookie"],
-                        edge_vs_market=ev_data["edge_vs_market"],
-                        kelly_full=ev_data["kelly_full"],
-                        suggested_virtual_stake=ev_data["suggested_virtual_stake"] * bankroll_initial,
-                        confidence_score=ev_data["confidence_score"],
-                        created_at=now,
-                    )
-                    db.add(vb)
-                    created_vbs.append(vb)
+            _scan_selections(
+                match_id, None, market, line_val, group_snaps, expected_sels, model_probs, sample_size
+            )
 
         elif player_id is not None and market in PLAYER_PROP_MARKET_STAT and line_val is not None:
             player = players_map.get(player_id)
@@ -731,58 +805,22 @@ def recalculate_models_and_value_bets(db: Session) -> dict[str, int]:
             if line_res is None:
                 continue
 
-            consensus_novig, avg_margin = _compute_consensus_novig(
-                group_snaps, ("OVER", "UNDER")
+            prop_probs: dict[str, float] = {}
+            for sel, raw_prob in (("OVER", line_res["prob_over"]), ("UNDER", line_res["prob_under"])):
+                # Near-certain model outputs are not priceable picks.
+                if 0.005 < raw_prob < 0.995:
+                    prop_probs[sel] = raw_prob
+
+            _scan_selections(
+                match_id,
+                player_id,
+                market,
+                line_val,
+                group_snaps,
+                ("OVER", "UNDER"),
+                prop_probs,
+                int(prop_pred["sample_size"]),
             )
-            sample_size = int(prop_pred["sample_size"])
-
-            for snap in group_snaps:
-                if snap.odd_decimal <= 1.0:
-                    continue
-                if snap.selection == "OVER":
-                    raw_prob = line_res["prob_over"]
-                elif snap.selection == "UNDER":
-                    raw_prob = line_res["prob_under"]
-                else:
-                    continue
-                if raw_prob <= 0.005 or raw_prob >= 0.995:
-                    continue
-                p_bot = _clamp_prob(raw_prob)
-                fair_mkt = consensus_novig.get(snap.selection)
-                if fair_mkt is not None:
-                    fair_mkt = _clamp_prob(fair_mkt)
-
-                ev_data = evaluate_value(
-                    prob_bot=p_bot,
-                    bookie_odd=snap.odd_decimal,
-                    fair_prob_market=fair_mkt,
-                    kelly_fraction=kelly_fraction,
-                    max_stake=max_stake_pct,
-                    sample_size=sample_size,
-                    market_margin=avg_margin,
-                )
-                if ev_data["ev"] >= min_ev:
-                    vb = ValueBet(
-                        match_id=match_id,
-                        player_id=player_id,
-                        market=market,
-                        selection=snap.selection,
-                        line=line_val,
-                        bookmaker=snap.bookmaker,
-                        bookie_odd=snap.odd_decimal,
-                        prob_bot=p_bot,
-                        fair_odd_bot=ev_data["fair_odd_bot"],
-                        fair_prob_market_novig=fair_mkt,
-                        ev=ev_data["ev"],
-                        edge_vs_bookie=ev_data["edge_vs_bookie"],
-                        edge_vs_market=ev_data["edge_vs_market"],
-                        kelly_full=ev_data["kelly_full"],
-                        suggested_virtual_stake=ev_data["suggested_virtual_stake"] * bankroll_initial,
-                        confidence_score=ev_data["confidence_score"],
-                        created_at=now,
-                    )
-                    db.add(vb)
-                    created_vbs.append(vb)
 
     db.flush()
 

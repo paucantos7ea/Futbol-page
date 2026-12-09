@@ -16,6 +16,7 @@ from backend.core.backtesting_metrics import (
 )
 from backend.core.math_engine import (
     bayesian_shrinkage,
+    blend_with_market,
     dixon_coles_rho_bounds,
     evaluate_value,
     expected_goals_lambdas,
@@ -256,6 +257,49 @@ class TestEvaluateValue:
     def test_invalid_inputs_raise(self, kwargs: dict[str, float]) -> None:
         with pytest.raises(ValueError):
             evaluate_value(**kwargs)
+
+    def test_confidence_penalises_large_model_market_disagreement(self) -> None:
+        common = {"bookie_odd": 2.30, "fair_prob_market": 0.46, "sample_size": 15, "market_margin": 0.03}
+        plausible = evaluate_value(prob_bot=0.47, model_prob=0.48, **common)
+        suspicious = evaluate_value(prob_bot=0.47, model_prob=0.70, **common)
+        assert plausible["ev"] > 0.0 and plausible["edge_vs_market"] > 0.0
+        # Same EV, but a 24pp model-vs-market gap is treated as model error, not edge.
+        assert abs(plausible["ev"] - suspicious["ev"]) < TOL
+        assert plausible["confidence_score"] > suspicious["confidence_score"]
+        assert abs(plausible["confidence_score"] - 100.0 * (1.0 - 0.03 / 0.12 * 0.25)) < TOL
+
+    def test_confidence_bounds_and_no_agreement_when_negative_ev(self) -> None:
+        neg = evaluate_value(prob_bot=0.30, bookie_odd=2.50, fair_prob_market=0.38, sample_size=15, market_margin=0.0)
+        # Only sample (35) and efficiency (25) components remain without EV/market agreement.
+        assert abs(neg["confidence_score"] - 60.0) < TOL
+        for p_model in (0.05, 0.5, 0.95):
+            res = evaluate_value(prob_bot=0.5, bookie_odd=2.2, fair_prob_market=0.45, model_prob=p_model)
+            assert 0.0 <= res["confidence_score"] <= 100.0
+
+    def test_invalid_model_prob_raises(self) -> None:
+        with pytest.raises(ValueError):
+            evaluate_value(prob_bot=0.5, bookie_odd=2.0, model_prob=1.0)
+
+
+class TestBlendWithMarket:
+    def test_extremes_and_linear_pool(self) -> None:
+        assert blend_with_market(0.60, 0.50, model_weight=1.0) == 0.60
+        assert blend_with_market(0.60, 0.50, model_weight=0.0) == 0.50
+        assert abs(blend_with_market(0.60, 0.50, model_weight=0.35) - 0.535) < TOL
+
+    def test_blend_preserves_total_probability_of_full_market(self) -> None:
+        model = [0.52, 0.27, 0.21]
+        market = remove_vig([2.10, 3.40, 3.90])["fair_probs"]
+        blended = [blend_with_market(pm, pk, 0.35) for pm, pk in zip(model, market)]
+        assert abs(sum(blended) - 1.0) < TOL
+
+    @pytest.mark.parametrize(
+        "args",
+        [(0.0, 0.5, 0.3), (0.5, 1.0, 0.3), (0.5, 0.5, -0.1), (0.5, 0.5, 1.1), (float("nan"), 0.5, 0.3)],
+    )
+    def test_invalid_inputs_raise(self, args: tuple[float, float, float]) -> None:
+        with pytest.raises(ValueError):
+            blend_with_market(*args)
 
 
 class TestBacktestingMetrics:

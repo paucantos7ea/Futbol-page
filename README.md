@@ -29,6 +29,23 @@ Plataforma 100% local, de coste \$0 y dominio **exclusivo de fútbol (soccer)** 
 
 ---
 
+## Calibración del Radar EV+
+
+El modelo (Poisson + Dixon-Coles y props NB/Poisson) se estima con pocas jornadas, así que por sí solo
+discrepa mucho del mercado. El Radar aplica tres filtros, ajustables desde **Control del Bot**:
+
+- **Peso del modelo (`model_weight`, 0.35):** `Prob. Bot = w · modelo + (1 − w) · No-Vig de Pinnacle`
+  (si Pinnacle no cotiza el mercado completo se usa el consenso No-Vig de todas las casas).
+- **Confirmación de mercado (`require_market_edge`, activado):** solo se publican cuotas que superan la cuota
+  justa No-Vig de referencia. Solo se muestra la **mejor cuota** por selección.
+- **Banda de EV:** entre `min_ev_threshold` (3%) y `max_ev_cap` (25%). Un EV mayor casi siempre es error del
+  modelo o una cuota desactualizada.
+
+El Confidence Score (0–100) suma tamaño de muestra (35), concordancia EV / Edge vs Mercado (40, penaliza
+discrepancias modelo-mercado de más de 4 puntos y llega a 0 con 20) y eficiencia del mercado (25).
+
+---
+
 ## Arranque Rápido en Local
 
 ### Linux / macOS

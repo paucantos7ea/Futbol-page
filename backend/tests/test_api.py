@@ -112,6 +112,28 @@ def test_value_bets_endpoint_and_filters(api_client: tuple[TestClient, sessionma
     assert items[0]["confidence_score"] >= items[-1]["confidence_score"]
 
 
+def test_value_bets_are_calibrated(api_client: tuple[TestClient, sessionmaker]) -> None:
+    """Regression guard: the radar must publish a short list of credible picks, not noise."""
+    client, _ = api_client
+    settings = client.get("/api/bot/settings").json()
+    items = client.get("/api/value-bets").json()["items"]
+
+    # 40 scheduled mock matches with deliberate soft-bookmaker mispricings: tens of picks, not thousands.
+    assert 10 <= len(items) <= 120
+
+    # One pick per selection (best available price only).
+    keys = [
+        (it["match_id"], it["player_id"], it["market"], it["line"], it["selection"]) for it in items
+    ]
+    assert len(keys) == len(set(keys))
+
+    for it in items:
+        assert settings["min_ev_threshold"] - 1e-12 <= it["ev"] <= settings["max_ev_cap"] + 1e-12
+        # Market confirmation: every price beats the reference no-vig fair odd.
+        assert it["fair_prob_market_novig"] is not None
+        assert it["fair_prob_market_novig"] * it["bookie_odd"] > 1.0
+
+
 def test_matches_list_and_detail(api_client: tuple[TestClient, sessionmaker]) -> None:
     client, _ = api_client
     res = client.get("/api/matches")
@@ -267,6 +289,9 @@ def test_bot_control_settings_and_run_now(api_client: tuple[TestClient, sessionm
     assert settings_res.status_code == 200
     orig_settings = settings_res.json()
     assert orig_settings["dixon_coles_rho"] == pytest.approx(-0.10)
+    assert orig_settings["model_weight"] == pytest.approx(0.35)
+    assert orig_settings["max_ev_cap"] == pytest.approx(0.25)
+    assert orig_settings["require_market_edge"] is True
 
     # Raising min_ev_threshold should coherently reduce active_value_bets
     initial_vb_count = client.get("/api/value-bets").json()["total"]
@@ -293,6 +318,13 @@ def test_bot_control_settings_and_run_now(api_client: tuple[TestClient, sessionm
         json={"dixon_coles_rho": -0.10, "min_ev_threshold": 0.03},
     )
     assert restore_res.status_code == 200
+
+    # Pure-market mode (model_weight=0) still works and invalid weights are rejected
+    pure_market = client.put("/api/bot/settings", json={"model_weight": 0.0})
+    assert pure_market.status_code == 200
+    assert pure_market.json()["model_weight"] == pytest.approx(0.0)
+    assert client.put("/api/bot/settings", json={"model_weight": 1.5}).status_code == 422
+    assert client.put("/api/bot/settings", json={"model_weight": 0.35}).status_code == 200
 
     run_res = client.post("/api/bot/run-now")
     assert run_res.status_code == 200

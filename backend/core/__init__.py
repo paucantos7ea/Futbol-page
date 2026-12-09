@@ -10,6 +10,7 @@ from backend.core.backtesting_metrics import (
 )
 from backend.core.math_engine import (
     bayesian_shrinkage,
+    blend_with_market,
     dixon_coles_rho_bounds,
     dixon_coles_tau,
     evaluate_value,
@@ -27,6 +28,7 @@ from backend.core.player_props_engine import (
 
 __all__ = [
     "bayesian_shrinkage",
+    "blend_with_market",
     "compute_avg_clv",
     "compute_brier_score",
     "compute_empirical_hit_rates",

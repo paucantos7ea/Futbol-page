@@ -355,6 +355,9 @@ export interface BotSettingsOut {
   kelly_fraction: number;
   max_stake_pct: number;
   min_ev_threshold: number;
+  max_ev_cap: number;
+  model_weight: number;
+  require_market_edge: boolean;
   virtual_bankroll_initial: number;
   auto_paper_bet_enabled: boolean;
 }
@@ -366,6 +369,9 @@ export interface BotSettingsUpdate {
   kelly_fraction?: number | null;
   max_stake_pct?: number | null;
   min_ev_threshold?: number | null;
+  max_ev_cap?: number | null;
+  model_weight?: number | null;
+  require_market_edge?: boolean | null;
   virtual_bankroll_initial?: number | null;
   auto_paper_bet_enabled?: boolean | null;
 }

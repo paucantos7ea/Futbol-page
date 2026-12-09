@@ -463,6 +463,9 @@ class BotSettingsOut(BaseModel):
     kelly_fraction: float
     max_stake_pct: float
     min_ev_threshold: float
+    max_ev_cap: float
+    model_weight: float
+    require_market_edge: bool
     virtual_bankroll_initial: float
     auto_paper_bet_enabled: bool
 
@@ -476,6 +479,9 @@ class BotSettingsUpdate(BaseModel):
     kelly_fraction: float | None = Field(default=None, gt=0.0, le=1.0)
     max_stake_pct: float | None = Field(default=None, gt=0.0, le=1.0)
     min_ev_threshold: float | None = Field(default=None, ge=-1.0, le=5.0)
+    max_ev_cap: float | None = Field(default=None, gt=0.0, le=5.0)
+    model_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    require_market_edge: bool | None = None
     virtual_bankroll_initial: float | None = Field(default=None, gt=0.0)
     auto_paper_bet_enabled: bool | None = None
 

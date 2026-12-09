@@ -110,6 +110,9 @@ export function BotControlPage() {
     kelly_fraction: 0.25,
     max_stake_pct: 0.05,
     min_ev_threshold: 0.03,
+    max_ev_cap: 0.25,
+    model_weight: 0.35,
+    require_market_edge: true,
     virtual_bankroll_initial: 100,
     auto_paper_bet_enabled: false,
   });
@@ -122,6 +125,9 @@ export function BotControlPage() {
         kelly_fraction: settings.kelly_fraction,
         max_stake_pct: settings.max_stake_pct,
         min_ev_threshold: settings.min_ev_threshold,
+        max_ev_cap: settings.max_ev_cap,
+        model_weight: settings.model_weight,
+        require_market_edge: settings.require_market_edge,
         virtual_bankroll_initial: settings.virtual_bankroll_initial,
         auto_paper_bet_enabled: settings.auto_paper_bet_enabled,
       });
@@ -421,6 +427,46 @@ export function BotControlPage() {
 
             <div>
               <label className="block text-xs font-semibold text-slate-200">
+                Tope Máximo EV (ratio, ej. 0.25 = 25%)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min={0.01}
+                max={5}
+                value={form.max_ev_cap ?? 0.25}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, max_ev_cap: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-amber-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Descarta EV demasiado altos: casi siempre son error del modelo o una cuota desactualizada.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
+                Peso del Modelo vs Mercado (0 – 1)
+              </label>
+              <input
+                type="number"
+                step="0.05"
+                min={0}
+                max={1}
+                value={form.model_weight ?? 0.35}
+                onChange={(e) =>
+                  setForm((f) => ({ ...f, model_weight: Number(e.target.value) }))
+                }
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-cyan-300 tabular-nums focus:border-cyan-500 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                Prob. Bot = peso × modelo + (1 − peso) × No-Vig de Pinnacle. 1 = solo modelo, 0 = solo mercado.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-200">
                 Bankroll Virtual Inicial (unidades)
               </label>
               <input
@@ -440,6 +486,25 @@ export function BotControlPage() {
                 Capital base utilizado para el cálculo de la curva de equity y tamaño de stake Kelly.
               </p>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-4 py-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-200">
+                Exigir confirmación del mercado
+              </div>
+              <div className="text-xs text-slate-400">
+                Solo publica picks cuya cuota supera la cuota justa No-Vig de referencia (Pinnacle).
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={Boolean(form.require_market_edge)}
+              onChange={(e) =>
+                setForm((f) => ({ ...f, require_market_edge: e.target.checked }))
+              }
+              className="h-5 w-5 accent-emerald-400 cursor-pointer"
+            />
           </div>
 
           <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-4 py-3">

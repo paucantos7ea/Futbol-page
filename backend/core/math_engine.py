@@ -335,6 +335,29 @@ def football_poisson_model(
     }
 
 
+def blend_with_market(
+    prob_model: float,
+    prob_market: float,
+    model_weight: float = 0.35,
+) -> float:
+    """Linear opinion pool shrinking the model probability toward the no-vig market probability.
+
+    p_blend = w * p_model + (1 - w) * p_market. With w = 1 the market is ignored and with
+    w = 0 the bot simply copies the market. Applied selection by selection to a complete
+    market (both inputs summing to 1), the blended probabilities also sum to 1.
+    """
+    p_mod = _check_finite(prob_model, "prob_model")
+    p_mkt = _check_finite(prob_market, "prob_market")
+    w = _check_finite(model_weight, "model_weight")
+    if not (0.0 < p_mod < 1.0):
+        raise ValueError(f"prob_model must be strictly in (0, 1), got {p_mod}")
+    if not (0.0 < p_mkt < 1.0):
+        raise ValueError(f"prob_market must be strictly in (0, 1), got {p_mkt}")
+    if not (0.0 <= w <= 1.0):
+        raise ValueError(f"model_weight must be in [0, 1], got {w}")
+    return w * p_mod + (1.0 - w) * p_mkt
+
+
 def evaluate_value(
     prob_bot: float,
     bookie_odd: float,
@@ -343,8 +366,15 @@ def evaluate_value(
     max_stake: float = 0.05,
     sample_size: int = 15,
     market_margin: float = 0.05,
+    model_prob: float | None = None,
 ) -> dict[str, float]:
-    """Evaluate Expected Value (EV+), fractional Kelly stake, and confidence score."""
+    """Evaluate Expected Value (EV+), fractional Kelly stake, and confidence score.
+
+    ``model_prob`` is the raw model probability before any market blending. When given
+    together with ``fair_prob_market`` it measures how far the model is from the no-vig
+    market for the confidence score: large disagreements lower confidence, because they
+    usually come from model error rather than from a real edge.
+    """
     p_bot = _check_finite(prob_bot, "prob_bot")
     odd = _check_finite(bookie_odd, "bookie_odd")
     k_frac = _check_finite(kelly_fraction, "kelly_fraction")
@@ -367,6 +397,12 @@ def evaluate_value(
         if not (0.0 < fair_mkt < 1.0):
             raise ValueError(f"fair_prob_market must be strictly in (0, 1), got {fair_mkt}")
 
+    p_model: float | None = None
+    if model_prob is not None:
+        p_model = _check_finite(model_prob, "model_prob")
+        if not (0.0 < p_model < 1.0):
+            raise ValueError(f"model_prob must be strictly in (0, 1), got {p_model}")
+
     ev = (p_bot * odd) - 1.0
     fair_odd_bot = 1.0 / p_bot
     edge_vs_bookie = p_bot - (1.0 / odd)
@@ -374,12 +410,21 @@ def evaluate_value(
     kelly_full = ev / (odd - 1.0)
     suggested_virtual_stake = min(max(0.0, kelly_full * k_frac), m_stake)
 
-    sample_score = min(n_sample / 15.0, 1.0) * 40.0
+    # Confidence score (0-100) = sample size (35) + EV/market agreement (40) + market efficiency (25).
+    sample_score = min(n_sample / 15.0, 1.0) * 35.0
     if ev > 0.0 and edge_vs_market > 0.0:
-        agreement_score = 40.0 * min(max(edge_vs_market, 0.0) / 0.08, 1.0)
+        # EV and Edge vs Market agree. Real edges against a no-vig market are small, so the
+        # score is full up to 4 percentage points of model-vs-market disagreement and falls
+        # linearly to zero at 20 points, where the "edge" is most likely model error.
+        if p_model is not None and fair_mkt is not None:
+            disagreement = abs(p_model - fair_mkt)
+        else:
+            disagreement = abs(edge_vs_market)
+        plausibility = 1.0 - min(max(disagreement - 0.04, 0.0) / 0.16, 1.0)
+        agreement_score = 40.0 * plausibility
     else:
-        agreement_score = 10.0
-    efficiency_score = max(0.0, 20.0 * (1.0 - max(m_margin, 0.0) / 0.12))
+        agreement_score = 0.0
+    efficiency_score = max(0.0, 25.0 * (1.0 - max(m_margin, 0.0) / 0.12))
     confidence_score = min(max(sample_score + agreement_score + efficiency_score, 0.0), 100.0)
 
     return {
