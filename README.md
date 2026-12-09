@@ -18,8 +18,8 @@ Plataforma 100% local, de coste \$0 y dominio **exclusivo de fútbol (soccer)** 
 
 1. **Eliminación de Vig (`remove_vig`):**
    - Método `power` (por defecto, corrige el *favorite-longshot bias* resolviendo $\sum (1/O_i)^k = 1$ por bisección a `1e-15`) y método `multiplicative`.
-2. **Suavizado Bayesiano & Decaimiento Temporal:**
-   - Promedios separados de ataque y defensa **Local vs Visitante** con ponderación exponencial $w_t = e^{-0.005 \cdot \Delta \text{días}}$ y contracción bayesiana hacia la media de la liga ($n_0$ configurable).
+2. **Suavizado Bayesiano Jerárquico & Decaimiento Temporal:**
+   - Fuerza global del equipo normalizada por sede (contracción bayesiana con $n_0$ configurable, por defecto `10.0`) usada como *prior* para los promedios **Local vs Visitante** ($3 \cdot n_0$), con ponderación exponencial $w_t = e^{-0.005 \cdot \Delta \text{días}}$.
 3. **Modelo Bivariado Poisson + Dixon-Coles (1997):**
    - PMF en espacio logarítmico (`lgamma`), corrección $\tau(h, a; \lambda_H, \lambda_A, \rho)$ en marcadores bajos (`0-0`, `0-1`, `1-0`, `1-1`), límite dinámico sin truncamiento para `1X2` y `Over/Under` (`0.5..4.5`), BTTS en forma cerrada exacta, Doble Oportunidad y matriz de marcadores `0-0` a `5-5`.
 4. **Motor de Player Props Discretos (`player_props_engine.py`):**
